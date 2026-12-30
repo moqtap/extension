@@ -6,7 +6,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { catalogTracksOf } from '../catalogs'
 import { DEFAULT_SHARE_CONTENT } from '../redact-trace'
 import {
-  requestDataCollection,
+  sentData,
   shareTrace,
   type ShareResult,
 } from '../share-trace'
@@ -47,7 +47,7 @@ function defaultTitle(s: SessionEntry): string {
 }
 const title = ref(defaultTitle(props.session))
 
-type Phase = 'form' | 'building' | 'uploading' | 'sharing' | 'done'
+type Phase = 'form' | 'confirm' | 'building' | 'uploading' | 'sharing' | 'done'
 const phase = ref<Phase>('form')
 const error = ref<string | null>(null)
 const result = ref<ShareResult | null>(null)
@@ -55,6 +55,7 @@ const copied = ref(false)
 
 const dialogEl = ref<HTMLElement | null>(null)
 const titleEl = ref<HTMLInputElement | null>(null)
+const backEl = ref<HTMLButtonElement | null>(null)
 
 onMounted(() => {
   emit('refreshOrgs')
@@ -92,18 +93,24 @@ function message(err: unknown): string {
 
 function submit() {
   if (org.value === null) return
-  // Inside the click, before any await: Firefox asks for consent here.
-  const consent = requestDataCollection(includeAuth.value)
-  void run(consent)
+  if (import.meta.env.FIREFOX) {
+    phase.value = 'confirm'
+    void nextTick(() => backEl.value?.focus())
+  } else void run()
 }
 
-async function run(consent: Promise<boolean>) {
+function back() {
+  phase.value = 'form'
+  void nextTick(() => titleEl.value?.focus())
+}
+
+/** The second click of a double click on "Upload and share" can land here. */
+function agree(ev: MouseEvent) {
+  if (ev.detail < 2) void run()
+}
+
+async function run() {
   error.value = null
-  if (!(await consent)) {
-    error.value =
-      'Sharing needs permission to send the capture to moqtap. Allow it when the browser asks.'
-    return
-  }
   phase.value = 'building'
   try {
     const trace = await props.buildTrace(props.session.sessionId)
@@ -157,7 +164,7 @@ const expiryText = computed(() =>
   days.value === 1 ? 'Expires in 1 day' : `Expires in ${days.value} days`,
 )
 
-const busy = computed(() => phase.value !== 'form' && phase.value !== 'done')
+const busy = computed(() => !['form', 'confirm', 'done'].includes(phase.value))
 const busyText = computed(
   () =>
     ({ building: 'Building trace…', uploading: 'Uploading…', sharing: 'Creating share…' })[
@@ -232,6 +239,22 @@ const busyText = computed(
         <div class="mq-dialog__actions">
           <button class="mq-btn mq-btn--primary" @click="emit('close')">
             {{ result.share.url ? "I've copied it" : 'Done' }}
+          </button>
+        </div>
+      </template>
+
+      <template v-else-if="phase === 'confirm'">
+        <p class="mq-dialog__body">
+          Send this session to moqtap? The upload contains
+          {{ sentData({ payloads: includePayloads, auth: includeAuth }) }}.
+          If you go back, nothing is sent.
+        </p>
+        <div class="mq-dialog__actions">
+          <button ref="backEl" class="mq-btn mq-btn--secondary" @click="back">
+            Back
+          </button>
+          <button class="mq-btn mq-btn--primary" :disabled="org === null" @click="agree">
+            Agree and upload
           </button>
         </div>
       </template>

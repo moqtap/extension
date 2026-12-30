@@ -52,35 +52,15 @@ export async function shareTrace(
 }
 
 /**
- * Firefox asks the user for the data collection categories the manifest
- * lists as optional (`data_collection_permissions`). The request has to run
- * inside the click, before anything is awaited. A Firefox too old to know
- * the key (before 140) rejects the call naming it, and then there is nothing
- * to ask. Any other refusal, a call outside a user gesture included, means
- * no consent: treating it as "nothing to ask" would upload unconsented.
+ * What an upload sends, for the question the dialog asks in Firefox before
+ * each one. Firefox's own prompt cannot open from a DevTools panel, which has
+ * no `browser.permissions`.
  */
-export function requestDataCollection(includeAuth: boolean): Promise<boolean> {
-  if (!import.meta.env.FIREFOX) return Promise.resolve(true)
-  const permissions = browser.permissions as unknown as {
-    request(p: { data_collection: string[] }): Promise<boolean>
-  }
-  try {
-    return permissions
-      .request({
-        data_collection: includeAuth
-          ? ['websiteContent', 'authenticationInfo']
-          : ['websiteContent'],
-      })
-      .catch(predatesDataCollection)
-  } catch (err) {
-    return Promise.resolve(predatesDataCollection(err))
-  }
-}
-
-/** True only for the schema error of a Firefox that does not know the key. */
-export function predatesDataCollection(err: unknown): boolean {
-  const message = err instanceof Error ? err.message : String(err)
-  // Firefox words it `Unexpected property "data_collection"`; only the key
-  // is matched, since the gesture error never names it.
-  return message.includes('data_collection')
+export function sentData(content: ShareContent): string {
+  const extra = [
+    ...(content.payloads ? ['object payloads'] : []),
+    ...(content.auth ? ['authorization tokens'] : []),
+  ]
+  const parts = ["the relay's address", 'stream and datagram details', 'control messages', ...extra]
+  return `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`
 }

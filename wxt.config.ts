@@ -79,14 +79,13 @@ export default defineConfig({
         // Capture is the MAIN-world content script (entrypoints/content.ts),
         // which Firefox runs from 128; below that the extension sees no
         // traffic. storage.session, for the access token and the sign-in
-        // flow, needs only 115. data_collection_permissions is read from 140
-        // and ignored before it, where share-trace.ts skips the consent prompt.
+        // flow, needs only 115. data_collection_permissions is read from 140.
         strict_min_version: '128.0',
         data_collection_permissions: {
           required: ['none'],
           // Sent only when the user shares a trace: the capture is the
           // website's content, and with "include authorization" ticked it
-          // carries the site's tokens. Requested at that click.
+          // carries the site's tokens. ShareDialog.vue asks before each upload.
           optional: ['websiteContent', 'authenticationInfo'],
         },
       },
