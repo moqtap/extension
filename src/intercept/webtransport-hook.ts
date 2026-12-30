@@ -511,24 +511,24 @@ function wrapReadableStream(
   interceptor: StreamInterceptor,
 ): void {
   if (!readable || typeof readable !== 'object') return
-  const rs = readable as { getReader: () => ReadableStreamReader }
+  const rs = readable as { getReader: (...options: unknown[]) => ReadableStreamReader }
   if (typeof rs.getReader !== 'function') return
 
   let opens = opener
   const origGetReader = rs.getReader.bind(rs)
-  rs.getReader = () => {
-    const reader = origGetReader()
+  rs.getReader = (...options) => {
+    const reader = origGetReader(...options)
     const origRead = reader.read.bind(reader)
-    reader.read = () =>
-      origRead().then(
+    reader.read = (...args) =>
+      origRead(...args).then(
         (result: ReadableStreamReadResult<unknown>) => {
-          if (result.done) {
-            interceptor.onClose(sessionId, streamId)
-          } else if (result.value instanceof Uint8Array) {
+          const bytes = chunkBytes(result.value)
+          // A read of at least `min` bytes that the end cuts short is done and has bytes.
+          if (bytes && (!result.done || bytes.byteLength > 0)) {
             interceptor.onData(
               sessionId,
               streamId,
-              result.value,
+              bytes,
               direction,
               bidi,
               undefined,
@@ -536,10 +536,11 @@ function wrapReadableStream(
             )
             opens = false
           }
+          if (result.done) interceptor.onClose(sessionId, streamId)
           return result
         },
         (err: unknown) => {
-          interceptor.onError(sessionId, streamId, err)
+          whenFailed(reader, err, () => interceptor.onError(sessionId, streamId, err))
           throw err
         },
       )
@@ -548,8 +549,22 @@ function wrapReadableStream(
 }
 
 /**
- * The bytes of a chunk a page writes: a buffer or any view of one, from any
- * realm. Null for anything else and for a detached buffer.
+ * Calls `report` if a read failed with its stream, which rejects `closed` with
+ * the same error. A read the page got wrong or gave up by releasing the reader
+ * does not.
+ */
+function whenFailed(reader: ReadableStreamReader, err: unknown, report: () => void): void {
+  reader.closed.then(
+    () => {},
+    (reason) => {
+      if (reason === err) report()
+    },
+  )
+}
+
+/**
+ * The bytes of a chunk a page reads or writes: a buffer or any view of one, from
+ * any realm. Null for anything else and for a detached buffer.
  */
 function chunkBytes(chunk: unknown): Uint8Array | null {
   if (chunk instanceof Uint8Array) return chunk
@@ -617,15 +632,15 @@ function tapIncomingStreams(
   isBidirectional: boolean,
 ): void {
   if (!incomingStreams || typeof incomingStreams !== 'object') return
-  const rs = incomingStreams as { getReader: () => ReadableStreamReader }
+  const rs = incomingStreams as { getReader: (...options: unknown[]) => ReadableStreamReader }
   if (typeof rs.getReader !== 'function') return
 
   const origGetReader = rs.getReader.bind(rs)
-  rs.getReader = () => {
-    const reader = origGetReader()
+  rs.getReader = (...options) => {
+    const reader = origGetReader(...options)
     const origRead = reader.read.bind(reader)
-    reader.read = () =>
-      origRead().then((result: ReadableStreamReadResult<unknown>) => {
+    reader.read = (...args) =>
+      origRead(...args).then((result: ReadableStreamReadResult<unknown>) => {
         if (!result.done && result.value) {
           const streamId = allocStreamId()
           const stream = result.value as Record<string, unknown>
@@ -683,17 +698,16 @@ function interceptDatagrams(
 
   // Intercept incoming datagrams (rx) by wrapping getReader
   if (dg.readable && typeof dg.readable === 'object') {
-    const rs = dg.readable as { getReader: () => ReadableStreamReader }
+    const rs = dg.readable as { getReader: (...options: unknown[]) => ReadableStreamReader }
     if (typeof rs.getReader === 'function') {
       const origGetReader = rs.getReader.bind(rs)
-      rs.getReader = () => {
-        const reader = origGetReader()
+      rs.getReader = (...options) => {
+        const reader = origGetReader(...options)
         const origRead = reader.read.bind(reader)
-        reader.read = () =>
-          origRead().then((result: ReadableStreamReadResult<unknown>) => {
-            if (!result.done && result.value instanceof Uint8Array) {
-              interceptor.onDatagram!(sessionId, result.value, 'rx')
-            }
+        reader.read = (...args) =>
+          origRead(...args).then((result: ReadableStreamReadResult<unknown>) => {
+            const bytes = chunkBytes(result.value)
+            if (!result.done && bytes) interceptor.onDatagram!(sessionId, bytes, 'rx')
             return result
           })
         return reader
@@ -725,8 +739,9 @@ function interceptDatagrams(
 // Minimal type stubs for stream reader/writer used in interception.
 // These are intentionally narrow — we only need the methods we wrap.
 interface ReadableStreamReader {
-  read: () => Promise<ReadableStreamReadResult<unknown>>
+  read: (...args: unknown[]) => Promise<ReadableStreamReadResult<unknown>>
   releaseLock: () => void
+  closed: Promise<unknown>
 }
 interface ReadableStreamReadResult<T> {
   done: boolean

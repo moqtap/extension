@@ -802,8 +802,8 @@ function __moqtapCopyBuf(bytes) {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
 }
 
-// The bytes of a chunk a page writes: a buffer or any view of one, from any
-// realm. Null for anything else and for a detached buffer.
+// The bytes of a chunk a page reads or writes: a buffer or any view of one, from
+// any realm. Null for anything else and for a detached buffer.
 function __moqtapBytes(chunk) {
   if (chunk instanceof Uint8Array) return chunk;
   try {
@@ -852,19 +852,24 @@ function __moqtapWrapReadable(rs, sessionId, sid, dir, bidi, opens) {
   if (!rs || typeof rs !== "object" || typeof rs.getReader !== "function") return;
   var orig = rs.getReader.bind(rs);
   rs.getReader = function() {
-    var reader = orig();
+    var reader = orig.apply(null, arguments);
     var origRead = reader.read.bind(reader);
     reader.read = function() {
-      return origRead().then(function(result) {
-        if (result.done) {
-          __moqtapSend({ type: "stream:closed", sessionId: sessionId, streamId: sid });
-        } else if (result.value instanceof Uint8Array) {
-          __moqtapSend({ type: "stream:data", sessionId: sessionId, streamId: sid, direction: dir, bidi: bidi, opens: opens, data: __moqtapCopyBuf(result.value), capturedAt: Date.now() });
+      return origRead.apply(null, arguments).then(function(result) {
+        var bytes = __moqtapBytes(result.value);
+        // A read of at least "min" bytes that the end cuts short is done and has bytes.
+        if (bytes && (!result.done || bytes.byteLength > 0)) {
+          __moqtapSend({ type: "stream:data", sessionId: sessionId, streamId: sid, direction: dir, bidi: bidi, opens: opens, data: __moqtapCopyBuf(bytes), capturedAt: Date.now() });
           opens = false;
         }
+        if (result.done) __moqtapSend({ type: "stream:closed", sessionId: sessionId, streamId: sid });
         return result;
       }, function(err) {
-        __moqtapSend({ type: "stream:error", sessionId: sessionId, streamId: sid, error: String(err) });
+        // A stream that fails rejects "closed" with the same error. A read the page got
+        // wrong or gave up by releasing the reader does not.
+        reader.closed.then(function() {}, function(reason) {
+          if (reason === err) __moqtapSend({ type: "stream:error", sessionId: sessionId, streamId: sid, error: String(err) });
+        });
         throw err;
       });
     };
@@ -900,10 +905,10 @@ function __moqtapTapIncoming(incoming, sessionId, isBidi) {
   if (!incoming || typeof incoming !== "object" || typeof incoming.getReader !== "function") return;
   var orig = incoming.getReader.bind(incoming);
   incoming.getReader = function() {
-    var reader = orig();
+    var reader = orig.apply(null, arguments);
     var origRead = reader.read.bind(reader);
     reader.read = function() {
-      return origRead().then(function(result) {
+      return origRead.apply(null, arguments).then(function(result) {
         if (!result.done && result.value) {
           var sid = __moqtapNextStreamId++;
           var stream = result.value;
@@ -926,12 +931,13 @@ function __moqtapInterceptDatagrams(dg, sessionId) {
   if (dg.readable && typeof dg.readable === "object" && typeof dg.readable.getReader === "function") {
     var origGetReader = dg.readable.getReader.bind(dg.readable);
     dg.readable.getReader = function() {
-      var reader = origGetReader();
+      var reader = origGetReader.apply(null, arguments);
       var origRead = reader.read.bind(reader);
       reader.read = function() {
-        return origRead().then(function(result) {
-          if (!result.done && result.value instanceof Uint8Array) {
-            __moqtapSend({ type: "datagram:data", sessionId: sessionId, direction: "rx", data: __moqtapCopyBuf(result.value), capturedAt: Date.now() });
+        return origRead.apply(null, arguments).then(function(result) {
+          var bytes = __moqtapBytes(result.value);
+          if (!result.done && bytes) {
+            __moqtapSend({ type: "datagram:data", sessionId: sessionId, direction: "rx", data: __moqtapCopyBuf(bytes), capturedAt: Date.now() });
           }
           return result;
         });

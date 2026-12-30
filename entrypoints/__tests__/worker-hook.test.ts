@@ -171,6 +171,127 @@ describe('the chunk that opens a stream', () => {
   })
 })
 
+/** A stream of bytes, as a WebTransport receive stream is. */
+const byteStream = (chunks: number[][], end = true) =>
+  new ReadableStream({
+    type: 'bytes',
+    start(c) {
+      for (const chunk of chunks) c.enqueue(new Uint8Array(chunk))
+      if (end) c.close()
+    },
+    pull: (c) => c.byobRequest && end && c.byobRequest.respond(0),
+  } as UnderlyingByteSource)
+
+/** What a page reading with its own buffers gets, and what a mode it got wrong does. */
+// biome-ignore lint/suspicious/noExplicitAny: the page's untyped transport
+async function readByob(wt: any): Promise<unknown[]> {
+  const { readable } = await wt.createBidirectionalStream()
+  const got: unknown[] = []
+  const attempt = async (f: () => unknown) => {
+    try {
+      return await f()
+    } catch (e) {
+      return (e as Error).name
+    }
+  }
+  for (const mode of ['x', null]) got.push(await attempt(() => readable.getReader({ mode })))
+  got.push(await attempt(() => wt.incomingUnidirectionalStreams.getReader({ mode: 'byob' })))
+  const reader = readable.getReader({ mode: 'byob' })
+  got.push(reader instanceof ReadableStreamBYOBReader)
+  got.push(await attempt(() => reader.read(new Uint8Array(0))))
+  let buffer = new ArrayBuffer(4)
+  for (let i = 0; i < 2; i++) {
+    const { value } = await reader.read(new Uint8Array(buffer, 0, 2))
+    got.push([...value])
+    buffer = value.buffer
+  }
+  const view = await reader.read(new DataView(buffer))
+  got.push([view.value instanceof DataView, view.value.byteLength, view.done])
+  const end = await reader.read(new Uint8Array(4))
+  got.push([end.done, end.value.byteLength])
+  const datagram = await wt.datagrams.readable.getReader({ mode: 'byob' }).read(new Uint8Array(8))
+  got.push([[...datagram.value], datagram.value.buffer.byteLength])
+  return got
+}
+
+const READ_BYOB = [
+  'TypeError', 'TypeError', 'TypeError', true, 'TypeError',
+  [1, 2], [3, 4], [true, 1, false], [true, 0],
+  [[9, 8], 8],
+]
+
+class ByteWebTransport extends StreamingWebTransport {
+  datagrams = { readable: byteStream([[9, 8]], false), writable: new WritableStream() }
+  createBidirectionalStream = async () => ({ readable: byteStream([[1, 2, 3, 4, 5]]), writable: new WritableStream() })
+}
+
+describe('a worker that reads with its own buffers', () => {
+  const install = (WebTransport: unknown) => {
+    const scope = fakeDedicated()
+    scope.WebTransport = WebTransport
+    scope.location = { href: 'https://page.example/w.js' }
+    evaluateHook(scope, undefined)
+    const seen = () =>
+      scope.postMessage.mock.calls
+        .map(([m]: AnyScope[]) => m.payload)
+        .filter((p: AnyScope) => /^(stream|datagram):/.test(p?.type))
+        .map((p: AnyScope) => [p.type, ...new Uint8Array(p.data ?? [])])
+    return { wt: new scope.WebTransport('https://relay.example'), seen }
+  }
+
+  it('gets what the browser gives, and its bytes are captured', async () => {
+    const { wt, seen } = install(ByteWebTransport)
+    expect(await readByob(wt)).toEqual(READ_BYOB)
+    expect(seen()).toEqual([
+      ['stream:data', 1, 2],
+      ['stream:data', 3, 4],
+      ['stream:data', 5],
+      ['stream:closed'],
+      ['datagram:data', 9, 8],
+    ])
+  })
+
+  it('has the bytes of a read that the end of the stream cut short captured', async () => {
+    const { wt, seen } = install(
+      class extends StreamingWebTransport {
+        createBidirectionalStream = async () => ({
+          readable: { getReader: () => ({ read: async () => ({ done: true, value: new Uint8Array([7]) }) }) } as never,
+          writable: new WritableStream(),
+        })
+      },
+    )
+    const { readable } = await wt.createBidirectionalStream()
+    await readable.getReader().read()
+    expect(seen()).toEqual([['stream:data', 7], ['stream:closed']])
+  })
+
+  it('does not report a read it gave up as a failed stream', async () => {
+    const { wt, seen } = install(StreamingWebTransport)
+    const { readable } = await wt.createBidirectionalStream()
+    const reader = readable.getReader()
+    await reader.read()
+    await reader.read()
+    const pending = reader.read()
+    reader.releaseLock()
+    await expect(pending).rejects.toThrow(TypeError)
+    expect(seen()).toEqual([['stream:data', 1], ['stream:data', 2]])
+  })
+
+  it('reports a stream that fails', async () => {
+    const { wt, seen } = install(
+      class extends StreamingWebTransport {
+        createBidirectionalStream = async () => ({
+          readable: new ReadableStream({ start: (c) => c.error(new TypeError('reset')) }),
+          writable: new WritableStream(),
+        })
+      },
+    )
+    const { readable } = await wt.createBidirectionalStream()
+    await expect(readable.getReader().read()).rejects.toThrow('reset')
+    expect(seen()).toEqual([['stream:error']])
+  })
+})
+
 describe('a dedicated worker still posts through self', () => {
   it('posts natively after the worker replaces or removes self.postMessage', () => {
     const scope = fakeDedicated()
