@@ -12,6 +12,7 @@
  * Worker-based WebTransport is NOT intercepted (spec decision D10).
  */
 
+import { runInNewContext } from 'node:vm'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import {
   installWebTransportHook,
@@ -873,5 +874,44 @@ describe('the chunk that opens a stream', () => {
     })
     await useEveryStream(new target.WebTransport('https://relay.example'))
     expect(seen).toEqual(OPENINGS)
+  })
+
+  it('is captured and marked once, whatever kind of buffer it is written as', async () => {
+    const bytes = (n: number) => new Uint8Array([n, n, n, n])
+    const chunks: [string, unknown][] = [
+      ['ArrayBuffer', bytes(1).buffer],
+      ['DataView', new DataView(bytes(1).buffer, 1, 2)],
+      ['Uint16Array', new Uint16Array(bytes(1).buffer)],
+      ['another realm', runInNewContext('new Uint8Array([1, 1]).buffer')],
+      ['empty first', new Uint8Array()],
+    ]
+    for (const [name, chunk] of chunks) {
+      const seen: unknown[] = []
+      const datagrams: number[][] = []
+      const target = {
+        WebTransport: class extends StreamingWebTransport {
+          datagrams = { writable: new WritableStream() }
+        },
+      } as unknown as typeof globalThis
+      installWebTransportHook(target, () => {}, {
+        onData: (_s, _i, data, _d, _b, _stack, opens) => seen.push([[...data], opens]),
+        onClose: () => {},
+        onError: () => {},
+        onDatagram: (_s, data) => datagrams.push([...data]),
+      })
+      const wt = new target.WebTransport('https://relay.example')
+      const writer = (await wt.createUnidirectionalStream()).getWriter()
+      await writer.write(chunk as BufferSource)
+      await writer.write(bytes(2))
+      await writer.write(bytes(3))
+      const first = Array(name === 'ArrayBuffer' || name === 'Uint16Array' ? 4 : 2).fill(1)
+      expect(seen, name).toEqual(
+        name === 'empty first'
+          ? [[[], true], [[2, 2, 2, 2], true], [[3, 3, 3, 3], false]]
+          : [[first, true], [[2, 2, 2, 2], false], [[3, 3, 3, 3], false]],
+      )
+      await wt.datagrams.writable.getWriter().write(chunk as BufferSource)
+      expect(datagrams, name).toEqual([name === 'empty first' ? [] : first])
+    }
   })
 })

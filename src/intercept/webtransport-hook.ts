@@ -548,6 +548,21 @@ function wrapReadableStream(
 }
 
 /**
+ * The bytes of a chunk a page writes: a buffer or any view of one, from any
+ * realm. Null for anything else and for a detached buffer.
+ */
+function chunkBytes(chunk: unknown): Uint8Array | null {
+  if (chunk instanceof Uint8Array) return chunk
+  try {
+    if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+    if (Object.prototype.toString.call(chunk) === '[object ArrayBuffer]') return new Uint8Array(chunk as ArrayBuffer)
+  } catch {
+    /* detached: the native write rejects it */
+  }
+  return null
+}
+
+/**
  * Wrap a WritableStream to intercept chunks as they are written.
  * When captureStack is true, captures a stack trace at each write site
  * and passes it to the interceptor (used for bidirectional/control streams).
@@ -573,10 +588,11 @@ function wrapWritableStream(
     const writer = origGetWriter()
     const origWrite = writer.write.bind(writer)
     writer.write = (chunk?: unknown) => {
-      if (chunk instanceof Uint8Array) {
+      const bytes = chunkBytes(chunk)
+      if (bytes) {
         const stack = captureStack ? new Error().stack : undefined
-        interceptor.onData(sessionId, streamId, chunk, direction, bidi, stack, opens)
-        if (chunk.byteLength > 0) opens = false
+        interceptor.onData(sessionId, streamId, bytes, direction, bidi, stack, opens)
+        if (bytes.byteLength > 0) opens = false
       }
       return origWrite(chunk)
     }
@@ -694,8 +710,9 @@ function interceptDatagrams(
         const writer = origGetWriter()
         const origWrite = writer.write.bind(writer)
         writer.write = (chunk?: unknown) => {
-          if (chunk instanceof Uint8Array) {
-            interceptor.onDatagram!(sessionId, chunk, 'tx')
+          const bytes = chunkBytes(chunk)
+          if (bytes) {
+            interceptor.onDatagram!(sessionId, bytes, 'tx')
           }
           return origWrite(chunk)
         }

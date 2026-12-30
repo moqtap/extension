@@ -802,6 +802,17 @@ function __moqtapCopyBuf(bytes) {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
 }
 
+// The bytes of a chunk a page writes: a buffer or any view of one, from any
+// realm. Null for anything else and for a detached buffer.
+function __moqtapBytes(chunk) {
+  if (chunk instanceof Uint8Array) return chunk;
+  try {
+    if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    if (Object.prototype.toString.call(chunk) === "[object ArrayBuffer]") return new Uint8Array(chunk);
+  } catch(e) {}
+  return null;
+}
+
 // Whitelist the parseable WebTransportOptions fields. Wrapped because every
 // read touches a page-controlled object — a throwing getter here would break
 // the page's own connection.
@@ -868,10 +879,11 @@ function __moqtapWrapWritable(ws, sessionId, sid, dir, bidi, opens, captureStack
     var writer = orig();
     var origWrite = writer.write.bind(writer);
     writer.write = function(chunk) {
-      if (chunk instanceof Uint8Array) {
+      var bytes = __moqtapBytes(chunk);
+      if (bytes) {
         var stack = captureStack ? (new Error().stack || "") : undefined;
-        __moqtapSend({ type: "stream:data", sessionId: sessionId, streamId: sid, direction: dir, bidi: bidi, opens: opens, data: __moqtapCopyBuf(chunk), stack: stack, capturedAt: Date.now() });
-        if (chunk.byteLength > 0) opens = false;
+        __moqtapSend({ type: "stream:data", sessionId: sessionId, streamId: sid, direction: dir, bidi: bidi, opens: opens, data: __moqtapCopyBuf(bytes), stack: stack, capturedAt: Date.now() });
+        if (bytes.byteLength > 0) opens = false;
       }
       return origWrite(chunk);
     };
@@ -933,8 +945,9 @@ function __moqtapInterceptDatagrams(dg, sessionId) {
       var writer = origGetWriter();
       var origWrite = writer.write.bind(writer);
       writer.write = function(chunk) {
-        if (chunk instanceof Uint8Array) {
-          __moqtapSend({ type: "datagram:data", sessionId: sessionId, direction: "tx", data: __moqtapCopyBuf(chunk), capturedAt: Date.now() });
+        var bytes = __moqtapBytes(chunk);
+        if (bytes) {
+          __moqtapSend({ type: "datagram:data", sessionId: sessionId, direction: "tx", data: __moqtapCopyBuf(bytes), capturedAt: Date.now() });
         }
         return origWrite(chunk);
       };

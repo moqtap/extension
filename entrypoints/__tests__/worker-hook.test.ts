@@ -20,6 +20,7 @@
  * vitest run, and fails the build. Nested directories are not globbed.
  */
 
+import { runInNewContext } from 'node:vm'
 import { describe, expect, it, vi } from 'vitest'
 
 vi.hoisted(() => {
@@ -130,6 +131,43 @@ describe('the chunk that opens a stream', () => {
       .filter((p: AnyScope) => p?.type === 'stream:data')
       .map((p: AnyScope) => [p.streamId, p.direction, p.opens])
     expect(seen).toEqual(OPENINGS)
+  })
+
+  it('is captured and marked once, whatever kind of buffer it is written as', async () => {
+    const bytes = (n: number) => new Uint8Array([n, n, n, n])
+    const chunks: [string, unknown][] = [
+      ['ArrayBuffer', bytes(1).buffer],
+      ['DataView', new DataView(bytes(1).buffer, 1, 2)],
+      ['Uint16Array', new Uint16Array(bytes(1).buffer)],
+      ['another realm', runInNewContext('new Uint8Array([1, 1]).buffer')],
+      ['empty first', new Uint8Array()],
+    ]
+    for (const [name, chunk] of chunks) {
+      const scope = fakeDedicated()
+      scope.WebTransport = class extends StreamingWebTransport {
+        datagrams = { writable: new WritableStream() }
+      }
+      scope.location = { href: 'https://page.example/w.js' }
+      evaluateHook(scope, undefined)
+      const wt = new scope.WebTransport('https://relay.example')
+      const writer = (await wt.createUnidirectionalStream()).getWriter()
+      await writer.write(chunk)
+      await writer.write(bytes(2))
+      await writer.write(bytes(3))
+      await wt.datagrams.writable.getWriter().write(chunk)
+      const seen = scope.postMessage.mock.calls
+        .map(([m]: AnyScope[]) => m.payload)
+        .filter((p: AnyScope) => p?.data)
+        .map((p: AnyScope) => [p.type, [...new Uint8Array(p.data)], p.opens])
+      const empty = name === 'empty first'
+      const first = Array(name === 'ArrayBuffer' || name === 'Uint16Array' ? 4 : 2).fill(1)
+      expect(seen, name).toEqual([
+        ['stream:data', empty ? [] : first, true],
+        ['stream:data', [2, 2, 2, 2], empty],
+        ['stream:data', [3, 3, 3, 3], false],
+        ['datagram:data', empty ? [] : first, undefined],
+      ])
+    }
   })
 })
 
