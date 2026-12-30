@@ -7,6 +7,8 @@
  *   event its level excludes, so this is all or nothing. Every control
  *   message and error event loses its wire bytes, which SPEC.md gates at
  *   `full`, above the payloads.
+ *   Properties that carry content go too: an event timeline's header data and
+ *   CMAF headers (see redact-properties.ts).
  * - **Auth off:**
  *   - each control message's wire bytes go through the draft's own
  *     `redactAuthTokens`, which zero-fills every Authorization Token value in
@@ -25,12 +27,15 @@
  * - **Catalogs (payloads on):** MSF/CMSF catalogs are found by shape, on any
  *   track. Their `trackBaseKey` is always replaced; with auth off, so are
  *   their `token`s, `authInfo` values and the query and fragment of their
- *   `connectionUri` and DRM system URLs. Other JSON payloads get the same
+ *   `connectionUri` (`connectionURI` in MSF-02) and DRM system URLs. Other JSON payloads get the same
  *   fields replaced by name. A gzip payload is decompressed, redacted and
- *   recompressed. A payload that may hold such a field but cannot be
- *   redacted (gzip that does not decompress or exceeds 16 MiB decompressed,
- *   JSON that does not parse, text that is not UTF-8) loses its payload event
- *   and keeps its header, as does an unframed stream that holds gzip. The
+ *   recompressed, newline-delimited JSON is redacted line by line. A payload
+ *   that may hold such a field but cannot be redacted (gzip that does not
+ *   decompress or exceeds 16 MiB decompressed, JSON that does not parse, text
+ *   that is not UTF-8) loses its payload event and keeps its header, as does
+ *   an unframed stream that holds gzip. With auth on, only what may hold a
+ *   `trackBaseKey` counts. On a track known to be a catalog, whatever does
+ *   not read as JSON goes. The
  *   bytes of an error event on a data stream, or on no stream it names, are
  *   treated as such a stream's.
  * - A trace keeps the wire bytes of its control messages and error events
@@ -60,6 +65,14 @@ import { redactAuthTokens as r23 } from '@moqtap/codec/draft23'
 import { redactCatalogText, redactJsonText } from '@moqtap/media/catalog'
 import { fitDetail } from '@/src/trace/detail'
 import type { SupportedDraft } from '@/src/types/common'
+import {
+  blank,
+  type Withhold,
+  withheldFrom,
+  withholdFromMessage,
+  withoutPayloads,
+  withPayloads,
+} from './redact-properties'
 import type {
   ObjectHeaderEvent,
   ObjectPayloadEvent,
@@ -181,14 +194,30 @@ const CATALOG_FIELD = fieldPattern([
   'token',
   'authInfo',
   'connectionUri',
+  'connectionURI',
+  'contentProtections',
+  'drmSystem',
+  'laURL',
+  'certURL',
+  'authzURL',
 ])
 
 /**
  * Fields the redactor replaces: the content key always, the credentials with
- * `credentials`. `drmSystem` holds the DRM system URLs.
+ * `credentials`. `drmSystem` holds the DRM system URLs, which are also named
+ * for text that starts inside one.
  */
 const KEY_FIELDS = ['trackBaseKey']
-const CREDENTIAL_FIELDS = ['token', 'authInfo', 'connectionUri', 'drmSystem']
+const CREDENTIAL_FIELDS = [
+  'token',
+  'authInfo',
+  'connectionUri',
+  'connectionURI',
+  'drmSystem',
+  'laURL',
+  'certURL',
+  'authzURL',
+]
 const SECRET_FIELD = fieldPattern(KEY_FIELDS)
 const SECRET_OR_CREDENTIAL_FIELD = fieldPattern([
   ...KEY_FIELDS,
@@ -216,6 +245,24 @@ function catalogCandidate(bytes: Uint8Array): 'gzip' | 'json' | null {
     else break
   }
   return bytes[i] === 0x7b || bytes[i] === 0x5b ? 'json' : null
+}
+
+/**
+ * Whether bytes that do not parse still start as JSON text does: a brace and a
+ * member name, or a bracket and a value, in text without control characters.
+ * NULs count as part of UTF-16.
+ */
+function startsAsJson(bytes: Uint8Array): boolean {
+  const text = new TextDecoder('latin1')
+    .decode(bytes.subarray(0, 128))
+    .replace(/^(?:\xef\xbb\xbf|\s)+/, '')
+    .replaceAll('\0', '')
+  // Control characters tell media from text.
+  if (/[\x01-\x08\x0b\x0c\x0e-\x1f]/.test(text)) return false
+  // After a number or a word, `[2026-01-31]` and `[1] text` are log lines.
+  return /^(?:\{\s*(?:["}]|$)|\[\s*(?:$|[[{"]|(?:-?[\d.eE+]*|t(?:r(?:ue?)?)?|f(?:a(?:l(?:se?)?)?)?|n(?:u(?:ll?)?)?)\s*(?:$|,|\]\s*(?:$|[,\]}]))))/.test(
+    text,
+  )
 }
 
 /** Whether `needle` occurs anywhere in `bytes`. */
@@ -287,8 +334,8 @@ function redactJson(
 }
 
 /**
- * Whether a payload that is not JSON may hold a catalog's secrets: it names
- * one, or (`framed` false) it holds gzip, whose content cannot be read.
+ * Whether bytes that are not JSON may hold a catalog's secrets: they name one,
+ * or (`framed` false) they hold gzip, whose content cannot be read.
  */
 function mayHoldSecret(
   bytes: Uint8Array,
@@ -300,6 +347,97 @@ function mayHoldSecret(
   return secret.test(new TextDecoder('latin1').decode(bytes))
 }
 
+/** Whether bytes are UTF-8, but for a character cut off at the end. */
+function isUtf8(bytes: Uint8Array): boolean {
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(bytes, { stream: true })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Whether text that opens as JSON but does not parse may hold a secret. With
+ * `credentials` any piece of a catalog may; without, only one that names a
+ * content key, or whose damaged bytes may hide the name.
+ */
+function mayBeCatalogPiece(
+  bytes: Uint8Array,
+  credentials: boolean,
+  framed: boolean,
+): boolean {
+  if (mayHoldSecret(bytes, credentials, framed)) return true
+  if (!credentials) return startsAsJson(bytes) && !isUtf8(bytes)
+  return (
+    startsAsJson(bytes) ||
+    CATALOG_FIELD.test(new TextDecoder('latin1').decode(bytes))
+  )
+}
+
+/**
+ * Newline-delimited JSON with each line redacted: `bytes` itself when nothing
+ * changed, null when it is something else. Every line is an object or an
+ * array; the last may be cut off, if it holds no secret.
+ */
+function redactLines(
+  bytes: Uint8Array,
+  credentials: boolean,
+): Uint8Array | null {
+  if (!isUtf8(bytes)) return null
+  const lines: Uint8Array[] = []
+  for (let at = 0; at < bytes.length; ) {
+    const end = bytes.indexOf(0x0a, at)
+    const next = end < 0 ? bytes.length : end + 1
+    lines.push(bytes.subarray(at, next))
+    at = next
+  }
+  const blank = (line: Uint8Array) =>
+    line.every((b) => b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d)
+  const filled = lines.flatMap((line, i) => (blank(line) ? [] : [i]))
+  if (filled.length < 2) return null
+  let changed = false
+  for (const i of filled) {
+    const line = lines[i]!
+    if (catalogCandidate(line) !== 'json') return null
+    const out = redactJson(line, credentials)
+    if (out === null) {
+      if (i !== filled.at(-1) || mayBeCatalogPiece(line, credentials, true))
+        return null
+    } else if (out !== line) {
+      lines[i] = out
+      changed = true
+    }
+  }
+  if (!changed) return bytes
+  const joined = new Uint8Array(lines.reduce((n, line) => n + line.length, 0))
+  let at = 0
+  for (const line of lines) {
+    joined.set(line, at)
+    at += line.length
+  }
+  return joined
+}
+
+/**
+ * Text that opens as JSON, redacted: `bytes` itself when nothing changed,
+ * `undefined` when it cannot be vouched for.
+ */
+function redactText(
+  bytes: Uint8Array,
+  credentials: boolean,
+  framed: boolean,
+  catalog: boolean,
+): Uint8Array | undefined {
+  const redacted = redactJson(bytes, credentials)
+  if (redacted !== null) return redacted
+  if (catalog) return undefined
+  return (
+    redactLines(bytes, credentials) ??
+    (mayBeCatalogPiece(bytes, credentials, framed) ? undefined : bytes)
+  )
+}
+
 /**
  * A gzip payload redacted and recompressed: `bytes` itself when nothing
  * changed, `undefined` when it cannot be vouched for.
@@ -307,15 +445,18 @@ function mayHoldSecret(
 async function redactGzip(
   bytes: Uint8Array,
   credentials: boolean,
+  catalog: boolean,
 ): Promise<Uint8Array | undefined> {
   const plain = await gunzip(bytes)
   if (plain === undefined) return undefined
   const kind = catalogCandidate(plain)
   if (kind === null)
-    return mayHoldSecret(plain, credentials, false) ? undefined : bytes
+    return catalog || mayHoldSecret(plain, credentials, false)
+      ? undefined
+      : bytes
   if (kind === 'gzip') return undefined
-  const redacted = redactJson(plain, credentials)
-  if (redacted === null) return undefined
+  const redacted = redactText(plain, credentials, false, catalog)
+  if (redacted === undefined) return undefined
   return redacted === plain ? bytes : gzip(redacted)
 }
 
@@ -323,30 +464,28 @@ async function redactGzip(
  * One object payload, ready to share: unchanged, with the redacted payload
  * and size, or `undefined` (drop it) when it may hold catalog secrets that
  * cannot be redacted. `credentials` is the auth toggle off. `framed` is false
- * for a payload with no object header, which is a whole stream.
+ * for a payload with no object header, which is a whole stream. `catalog` says
+ * its track is a catalog: then only what was read and redacted is kept.
  */
 export async function redactCatalogPayload(
   e: ObjectPayloadEvent,
   credentials: boolean,
   framed = true,
+  catalog = false,
 ): Promise<ObjectPayloadEvent | undefined> {
   const bytes = e.payload
-  if (bytes === undefined) return e
+  if (bytes === undefined || bytes.length === 0) return e
   const kind = catalogCandidate(bytes)
   if (kind === null)
-    return mayHoldSecret(bytes, credentials, framed) ? undefined : e
+    return catalog || mayHoldSecret(bytes, credentials, framed)
+      ? undefined
+      : e
   const out =
     kind === 'gzip'
-      ? await redactGzip(bytes, credentials)
-      : redactJson(bytes, credentials)
+      ? await redactGzip(bytes, credentials, catalog)
+      : redactText(bytes, credentials, framed, catalog)
   if (out === bytes) return e
-  if (out !== null && out !== undefined)
-    return { ...e, payload: out, size: out.length }
-  if (kind === 'gzip') return undefined
-  // Not JSON, or not UTF-8: kept only if it names no catalog field.
-  return CATALOG_FIELD.test(new TextDecoder('latin1').decode(bytes))
-    ? undefined
-    : e
+  return out && { ...e, payload: out, size: out.length }
 }
 
 /**
@@ -356,6 +495,7 @@ export async function redactCatalogPayload(
 async function redactErrorBytes(
   e: TraceEvent,
   credentials: boolean,
+  catalog: boolean,
 ): Promise<TraceEvent> {
   const { raw, ...rest } = e as TraceEvent & { raw?: Uint8Array }
   if (raw === undefined) return e
@@ -363,6 +503,7 @@ async function redactErrorBytes(
     { type: 'object-payload', seq: 0, timestamp: 0, streamId: 0n, groupId: 0n, objectId: 0n, size: raw.length, payload: raw },
     credentials,
     false,
+    catalog,
   )
   return (out?.payload ? { ...rest, raw: out.payload } : rest) as TraceEvent
 }
@@ -375,23 +516,96 @@ function withoutRaw(e: TraceEvent): TraceEvent {
 }
 
 /**
+ * The events with every property value `withhold` names zero-filled, in the
+ * object's header, in the datagram header bytes that repeat it, and in the
+ * control message, which then loses its wire bytes.
+ */
+function withholdProperties(
+  events: readonly TraceEvent[],
+  draft: string | null,
+  withhold: Withhold,
+): TraceEvent[] {
+  /** What each datagram's object loses, by stream id; null for all of it */
+  const lost = new Map<bigint, Uint8Array[] | null>()
+  const datagram = new Set<bigint>()
+  for (const e of events) {
+    if (e.type === 'stream-opened' && e.streamType === 1) {
+      datagram.add(BigInt(e.streamId))
+    }
+  }
+  const out = events.map((e) => {
+    if (e.type === 'control') {
+      const c = e as TraceEvent & { message: unknown }
+      const message = withholdFromMessage(c.message, draft, withhold)
+      return message === c.message ? e : withoutRaw({ ...c, message } as TraceEvent)
+    }
+    if (e.type !== 'object-header') return e
+    const { properties, ...rest } = e as ObjectHeaderEvent
+    const values = properties ? withheldFrom(properties, draft, withhold) : []
+    if (datagram.has(BigInt(e.streamId))) lost.set(BigInt(e.streamId), values)
+    if (!properties || values?.length === 0) return e
+    const kept = values && blank(properties, values)
+    return (kept ? { ...rest, properties: kept } : rest) as TraceEvent
+  })
+  return out.map((e) => {
+    if (e.type !== 'stream-opened' || e.streamType !== 1 || !e.headerRaw) return e
+    // Without its object, what the header bytes hold is not known.
+    const values = lost.get(BigInt(e.streamId))
+    const unread = values === undefined && withhold(null, e.headerRaw)
+    if (values?.length === 0 || (values === undefined && !unread)) return e
+    const { headerRaw, ...rest } = e
+    const kept = values && blank(headerRaw, values)
+    return (kept ? { ...rest, headerRaw: kept } : rest) as TraceEvent
+  })
+}
+
+/** The tracks the panel knows to be catalogs, as a trace's streams name them. */
+export interface CatalogTracks {
+  /** Track aliases, for subgroups and datagrams */
+  readonly aliases: ReadonlySet<bigint>
+  /** Request ids, for fetch streams */
+  readonly requests: ReadonlySet<bigint>
+}
+
+const NO_CATALOGS: CatalogTracks = { aliases: new Set(), requests: new Set() }
+
+/**
  * `controlStreams` are the ids of the session's control and request streams
  * as the panel knows them. The trace adds the ones it names itself: every
  * stream a control message carries a `streamId` for, which is each draft-17+
  * request stream, including one the panel never marked. An imported trace
- * has no panel markers at all.
+ * has no panel markers at all. On a stream of one of `catalogs`, content that
+ * cannot be read and redacted is left out whatever it looks like.
  */
 export async function redactTrace(
   trace: Trace,
   content: ShareContent,
   draft: string | null,
   controlStreams: ReadonlySet<bigint> = new Set(),
+  catalogs: CatalogTracks = NO_CATALOGS,
 ): Promise<Trace> {
   const known =
     draft !== null && Object.prototype.hasOwnProperty.call(REDACTORS, draft)
       ? (draft as SupportedDraft)
       : null
-  let events = trace.events
+  const catalogStreams = new Set<bigint>()
+  for (const e of trace.events) {
+    if (e.type !== 'stream-opened') continue
+    const { trackAlias, fetchRequestId } = e
+    if (
+      (trackAlias !== undefined && catalogs.aliases.has(BigInt(trackAlias))) ||
+      (fetchRequestId !== undefined &&
+        catalogs.requests.has(BigInt(fetchRequestId)))
+    )
+      catalogStreams.add(BigInt(e.streamId))
+  }
+  let events = withholdProperties(
+    trace.events,
+    draft,
+    content.payloads
+      ? withPayloads((bytes) => mayHoldSecret(bytes, !content.auth, false))
+      : withoutPayloads,
+  )
   const control = new Set(controlStreams)
   for (const e of events) {
     const id =
@@ -453,6 +667,8 @@ export async function redactTrace(
   }
   if (content.payloads) {
     const credentials = !content.auth
+    const onCatalog = (id: bigint | undefined) =>
+      id !== undefined && catalogStreams.has(BigInt(id))
     // Objects with a header; a payload without one is a whole stream.
     const objectKey = (e: {
       streamId: bigint
@@ -467,13 +683,17 @@ export async function redactTrace(
     const redacted = await Promise.all(
       events.map(async (e) => {
         if (dataError(e) || unplaced(e))
-          return dropped(e, await redactErrorBytes(e, credentials))
+          return dropped(
+            e,
+            await redactErrorBytes(e, credentials, onCatalog(streamOf(e))),
+          )
         if (e.type !== 'object-payload') return e
         const p = e as ObjectPayloadEvent
         const out = await redactCatalogPayload(
           p,
           credentials,
           headed.has(objectKey(p)),
+          onCatalog(p.streamId),
         )
         return out as TraceEvent | undefined
       }),

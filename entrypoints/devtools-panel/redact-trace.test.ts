@@ -558,6 +558,7 @@ const CATALOG = JSON.stringify({
       name: 'video',
       packaging: 'cmaf',
       connectionUri: 'https://cdn.example/live?sig=URI-SECRET#FRAG-SECRET',
+      connectionURI: 'moqt://cdn.example/live?sig=URI-SECRET#FRAG-SECRET',
       token: 'TOKEN-SECRET',
       authInfo: { bearer: { key: 'AUTHINFO-SECRET' } },
       trackBaseKey: 'BASEKEY-SECRET',
@@ -657,6 +658,7 @@ describe('catalog redaction for sharing', () => {
     ).tracks[0]!
     expect(track).toMatchObject({
       connectionUri: 'https://cdn.example/live?[redacted]#[redacted]',
+      connectionURI: 'moqt://cdn.example/live?[redacted]#[redacted]',
       token: '[redacted]',
       authInfo: { bearer: '[redacted]' },
       trackBaseKey: '[redacted]',
@@ -763,7 +765,7 @@ describe('catalog redaction for sharing', () => {
   it('gzip that names a secret outside JSON, does not decompress, holds broken JSON or is too large loses its payload and keeps its header', async () => {
     const named = await gzip(enc.encode('x "trackBaseKey": "K"'))
     const garbage = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 1, 2, 3, 4])
-    const broken = await gzip(enc.encode('{"a":'))
+    const broken = await gzip(enc.encode('{"trackBaseKey":'))
     const huge = await gzip(new Uint8Array(16 * 1024 * 1024 + 1).fill(0x20))
     for (const auth of [false, true]) {
       const out = await redactTrace(
@@ -913,10 +915,14 @@ describe('catalog redaction for sharing', () => {
       const left = catalogPayloads(
         await redactTrace(t, { payloads: true, auth }, '20'),
       )
-      // The arrays are JSON and are redacted in place; the rest are dropped.
-      expect([...left.keys()]).toEqual([0n, 1n, 2n])
+      // The arrays and lines are JSON and are redacted in place; the rest are dropped.
+      expect([...left.keys()]).toEqual([0n, 1n, 2n, 3n])
+      expect(text(left.get(3n)!.payload)).toBe(
+        `{"a":1}\n{"trackBase${B}u004bey":"[redacted]"}`,
+      )
       for (const p of left.values()) {
-        expect(() => JSON.parse(text(p.payload))).not.toThrow()
+        for (const line of text(p.payload).split('\n'))
+          expect(() => JSON.parse(line)).not.toThrow()
         expect(p.size).toBe(p.payload.length)
       }
       expect(contains(left.get(0n)!.payload, 'ARRAY-KEY')).toBe(false)

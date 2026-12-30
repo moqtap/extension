@@ -2,7 +2,7 @@
  * CMAF tracks and timeline tracks, read in the panel. A track is CMAF when
  * the session's catalogs agree on packaging "cmaf" (cmsf 3.5.1). Its CMAF
  * header comes from the catalogs, in the field their draft defines: cmsf-00 3.1 initData, cmsf-01 3.1
- * initDataList and initRef.
+ * initDataList and initRef, which in cmsf-02 3.1 may name a Track property.
  * Timeline tracks are read as timelines.ts says; a SAP type timeline is
  * compared with the CMAF track it describes (cmsf 3.6.1).
  */
@@ -20,6 +20,7 @@ import {
   parseCmafObject,
   type SapReading,
 } from '@moqtap/media/cmaf'
+import type { LocPropertyInput } from '@moqtap/media/loc'
 import {
   type SapTimelineEntry,
   severityOf,
@@ -54,6 +55,14 @@ import {
   undecodableOf,
 } from './loc'
 import { type ObjectFrames, objectFrames } from './frames'
+import {
+  inflateBudget,
+  propertyBytes,
+  sessionProperties,
+  trackCompression,
+  type TrackProperties,
+  unpackPayload,
+} from './msf-properties'
 import { mediaPackaging } from './packaging'
 import {
   makeProblem,
@@ -83,6 +92,20 @@ import {
 import type { SessionEntry, TrackEntry } from './use-inspector'
 
 export { cmsfDraftOf, SAP_TIMELINE_EVENT_TYPE }
+
+/** The CMSF sections cited here, as -00 and -01 number them, and where -02 has each. */
+const CMSF_02_SECTIONS = {
+  '3.1': '3.1',
+  '3.5.2.1': '3.7.4.1',
+  '3.5.2.2': '3.7.4.2',
+  '3.6.1': '3.8.1',
+} as const
+type CmsfRule = keyof typeof CMSF_02_SECTIONS
+
+function cmsfSection(draft: CmsfDraft | null, rule: CmsfRule): string {
+  if (draft === null) return `CMSF-00 ${rule}, CMSF-01 ${rule}`
+  return `${draft.toUpperCase()} ${draft === 'cmsf-02' ? CMSF_02_SECTIONS[rule] : rule}`
+}
 export type { TimelineObjectView, TimelineState }
 
 // ─── What the catalogs say ────────────────────────────────────────
@@ -99,6 +122,7 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
  * - `known`: every catalog describing the track gives these bytes, and they parse
  * - `none`: no catalog gives a header it can read;
  *   `other-draft-field` when one gives it in a field its draft does not define
+ *   `property` when it is in a Track property no message recorded has
  * - `conflict`: the catalogs give different headers, or some give none; none is used
  * - `ambiguous`: a catalog whose draft is open gives it in a field only some of
  *   its possible drafts define; none is used
@@ -107,6 +131,7 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
 export type CmafInit =
   | { status: 'known'; segment: InitSegment; size: number; signature: string }
   | { status: 'none'; reason: 'not-given' }
+  | { status: 'none'; reason: 'property'; type: number }
   | {
       status: 'none'
       reason: 'other-draft-field'
@@ -131,11 +156,22 @@ function initFieldOf(draft: CatalogDraft): InitField {
 
 type ClaimInit =
   | { bytes: Uint8Array | null }
+  | { property: number }
   | { otherField: InitField; drafts: CatalogDraft[] }
   | { ambiguous: InitField; drafts: CatalogDraft[] }
 
 /** What one catalog gives as a track's header, read by the field its draft defines. */
-function claimInit(c: TrackPackaging['claims'][number]): ClaimInit {
+function claimInit(
+  c: TrackPackaging['claims'][number],
+  properties: readonly LocPropertyInput[] | undefined,
+): ClaimInit {
+  const { initProperty } = c.track
+  if (initProperty) {
+    // An object-property, which cmsf-02 3.1 forbids, is the catalog's problem.
+    if (initProperty.scope === 'object') return { property: initProperty.type }
+    const bytes = propertyBytes(properties, initProperty.type)
+    return bytes ? { bytes } : { property: initProperty.type }
+  }
   // The catalog reader resolves initRef when given, and the track's initData otherwise.
   const field: InitField | null =
     c.track.initRef !== null ? 'initRef' : c.track.initData !== null ? 'initData' : null
@@ -179,6 +215,8 @@ export interface CmafObjectRecord {
   sap: SapReading
   sync: boolean | null
   eptMs: number[] | null
+  /** The earliest presentation time as cmsf-02 3.8.1 writes it, rounded down */
+  eptFloorMs: number | null
   /** The samples whose sync flag their frame contradicts; null when none do */
   frameMismatch: string | null
   /** Another copy of the object, from another source, reads differently */
@@ -383,10 +421,14 @@ export class SessionCmaf {
   >()
   /** Bumped whenever what the reader reports may have changed */
   revision = 0
+  /** The session's Track Properties, and its MoQT draft, which reads an object's */
+  properties: TrackProperties = new Map()
+  draft: string | undefined
+  private readonly inflated = inflateBudget()
 
-
-  private initOf(described: TrackPackaging): CmafInit {
-    const given = described.claims.map((c) => ({ c, init: claimInit(c) }))
+  private initOf(key: TrackKey, described: TrackPackaging): CmafInit {
+    const properties = this.properties.get(key)
+    const given = described.claims.map((c) => ({ c, init: claimInit(c, properties) }))
     const ambiguous = given.flatMap(({ c, init }) =>
       'ambiguous' in init
         ? [{ catalogName: c.catalogName, field: init.ambiguous, drafts: init.drafts }]
@@ -408,6 +450,9 @@ export class SessionCmaf {
       }
     }
     if (first === null) {
+      for (const { init } of given) {
+        if ('property' in init) return { status: 'none', reason: 'property', type: init.property }
+      }
       for (const { c, init } of given) {
         if (!('otherField' in init)) continue
         return {
@@ -446,7 +491,7 @@ export class SessionCmaf {
     return {
       key,
       draft: cmsfDraftOf(described),
-      init: this.initOf(described),
+      init: this.initOf(key, described),
       maxGrpSapStartingType: maxGrp ?? null,
       maxObjSapStartingType: maxObj ?? null,
       objectCount: this.cmafLogs.get(key)?.objectCount ?? 0,
@@ -460,7 +505,8 @@ export class SessionCmaf {
     packaging: ReadonlyMap<TrackKey, TrackPackaging>,
   ): TimelineState | null {
     const key = registryTrackKey(track)
-    const state = timelineStateOf(track, key, packaging.get(key))
+    const compression = trackCompression(this.properties.get(key))
+    const state = timelineStateOf(track, key, packaging.get(key), compression)
     if (!state) return null
     return {
       ...state,
@@ -533,6 +579,7 @@ export class SessionCmaf {
    * read before. `data` null means the bytes could not be had.
    */
   ingest(ref: CmafSourceRef, data: Uint8Array | null, draft: string | undefined): void {
+    this.draft = draft
     const signature =
       ref.target === 'cmaf' ? signatureOf(ref.state) : timelineSignature(ref.state)
     let p = this.progress.get(ref.source)
@@ -565,11 +612,11 @@ export class SessionCmaf {
       this.seen.add(key)
       added = true
       const groupId = obj.groupId ?? framing.headerFields.groupId ?? 0
-      const payload = data.subarray(obj.payloadOffset, obj.payloadOffset + obj.payloadLength)
       if (ref.target === 'cmaf') {
+        const payload = data.subarray(obj.payloadOffset, obj.payloadOffset + obj.payloadLength)
         this.addCmaf(ref.state, ref.source, obj, groupId, payload, signature)
       } else {
-        this.addTimeline(ref.state, ref.source, obj, groupId, payload)
+        this.addTimeline(ref.state, ref.source, obj, groupId, data)
       }
     }
     if (added) this.revision++
@@ -599,11 +646,13 @@ export class SessionCmaf {
       objectId: obj.objectId,
       payloadLength: obj.payloadLength,
       trackIds: object.trackIds,
-      // cmsf-00 through draft-ietf-moq-transport-10 9.1.1, cmsf-01 through msf-01 6.2
+      // cmsf-00 through draft-ietf-moq-transport-10 9.1.1, cmsf-01 through msf-01 6.2,
+      // cmsf-02 3.4
       findings: violations(object, init, state.draft, obj.objectId === 0),
       sap: object.sap,
       sync: object.firstSample.sync,
       eptMs: object.timing.eptMs,
+      eptFloorMs: object.timing.eptFloorMs,
       frameMismatch: objectFrames(payload, init).mismatches.join('; ') || null,
       conflicting: false,
     }
@@ -617,12 +666,19 @@ export class SessionCmaf {
     }
   }
 
+  private readTimeline(data: Uint8Array, obj: StreamObject, state: TimelineState): TimelineObjectView {
+    const unpacked = unpackPayload(data, obj, this.draft, state.compression, this.inflated)
+    return 'reason' in unpacked
+      ? { kind: 'invalid', problems: [], reason: unpacked.reason }
+      : readTimelineObject(unpacked.bytes, state)
+  }
+
   private addTimeline(
     state: TimelineState,
     source: LocSource,
     obj: StreamObject,
     groupId: number,
-    payload: Uint8Array,
+    data: Uint8Array,
   ): void {
     let log = this.timelineLogs.get(state.key)
     if (!log) {
@@ -630,7 +686,7 @@ export class SessionCmaf {
       this.timelineLogs.set(state.key, log)
     }
     log.objectCount++
-    const view = readTimelineObject(payload, state)
+    const view = this.readTimeline(data, obj, state)
     const at = location(groupId, obj.objectId)
     const reading = JSON.stringify([obj.payloadLength, view])
     const known = log.byLocation.get(at)
@@ -695,8 +751,7 @@ export class SessionCmaf {
     const signature = timelineSignature(state)
     const cached = this.timelineViews.get(key)
     if (cached && cached.signature === signature) return cached.view
-    const end = Math.min(obj.payloadOffset + obj.payloadLength, data.length)
-    const view = readTimelineObject(data.subarray(obj.payloadOffset, end), state)
+    const view = this.readTimeline(data, obj, state)
     this.timelineViews.set(key, { signature, view })
     return view
   }
@@ -741,8 +796,7 @@ export class SessionCmaf {
   }
 
   private cmafProblems(track: TrackEntry, state: CmafTrackState, out: PanelProblem[]): void {
-    const section = (s: string) =>
-      state.draft ? `${state.draft.toUpperCase()} ${s}` : `CMSF-00 ${s}, CMSF-01 ${s}`
+    const section = (s: CmsfRule) => cmsfSection(state.draft, s)
     const push = (f: TrackFinding) => out.push(trackProblem('cmaf', track, f))
     const { init } = state
     if (init.status === 'conflict') {
@@ -776,7 +830,8 @@ export class SessionCmaf {
     const log = this.cmafLogs.get(state.key)
     if (!log || log.objectCount === 0) return
     const examined = log.byLocation.size
-    if (init.status === 'none') {
+    // A header in a Track property no recorded message has is not known to be missing.
+    if (init.status === 'none' && init.reason !== 'property') {
       const other = init.reason === 'other-draft-field'
       push({
         id: 'cmaf.init.none',
@@ -789,7 +844,7 @@ export class SessionCmaf {
         expected:
           state.draft === 'cmsf-00'
             ? 'initData on the track'
-            : state.draft === 'cmsf-01'
+            : state.draft === 'cmsf-01' || state.draft === 'cmsf-02'
               ? 'initRef to an initDataList entry'
               : "The CMAF header in the field the catalog's draft defines",
         remedy: "Give the track's CMAF header in the field the catalog's draft defines",
@@ -987,8 +1042,7 @@ export class SessionCmaf {
     }
     if (state.kind !== 'sap') return
 
-    const section = (s: string) =>
-      state.draft ? `${state.draft.toUpperCase()} ${s}` : `CMSF-00 ${s}, CMSF-01 ${s}`
+    const section = (s: CmsfRule) => cmsfSection(state.draft, s)
 
     // The same Location in several timeline objects, with different values.
     const byLocation = new Map<
@@ -1036,8 +1090,23 @@ export class SessionCmaf {
     }
 
     if (state.depends.length !== 1) return
-    const describedKey = trackKey(state.namespace, state.depends[0]!)
-    const media = tracks.find((t) => registryTrackKey(t) === describedKey)
+    const name = state.depends[0]!
+    const sameNamespace = trackKey(state.namespace, name)
+    // "the Track Name of exactly one other track object in the catalog"
+    // (msf-02 5.2.15): a track only another catalog declares is not meant.
+    const own = new Set(packaging.get(state.key)?.claims.map((c) => c.catalog))
+    const declared = (t: TrackEntry) =>
+      state.draft !== 'cmsf-02' ||
+      packaging.get(registryTrackKey(t))?.claims.some((c) => own.has(c.catalog)) === true
+    let media = tracks.find((t) => registryTrackKey(t) === sameNamespace && declared(t))
+    // Whatever its namespace
+    if (!media && state.draft === 'cmsf-02') {
+      const named = new Map(
+        tracks.filter((t) => t.trackName === name && declared(t)).map((t) => [registryTrackKey(t), t]),
+      )
+      if (named.size === 1) [media] = named.values()
+    }
+    const describedKey = media ? registryTrackKey(media) : sameNamespace
     const mediaState = media ? this.trackState(media, packaging) : null
     const mediaLog = mediaState ? this.cmafLogs.get(describedKey) : undefined
     if (!media || !mediaState || !mediaLog) return
@@ -1061,9 +1130,20 @@ export class SessionCmaf {
       ) {
         said.push(`SAP type ${l.entry.sapType}, the media ${sap.candidates.join(' or ')}`)
       }
-      // cmsf 3.6.1 and the 3.6.2 example define a SAP type 3 time differently.
       const sap3 = l.entry.sapType === 3 || sap.sapType === 3
-      if (!sap3 && record.eptMs !== null && !record.eptMs.includes(l.entry.ept)) {
+      if (state.draft === 'cmsf-02') {
+        // The time is T_SAP, which a later object's samples may bring forward
+        // for SAP type 2, and which one object does not give for type 3.
+        const floor = record.eptFloorMs
+        const { ept, sapType } = l.entry
+        const type2 = sapType === 2 || sap.sapType === 2
+        if (!sap3 && floor !== null && (type2 ? ept > floor : ept !== floor)) {
+          said.push(`presentation time ${ept} ms, the media ${floor} ms`)
+        }
+      } else if (
+        // cmsf 3.6.1 and the 3.6.2 example define a SAP type 3 time differently.
+        !sap3 && record.eptMs !== null && !record.eptMs.includes(l.entry.ept)
+      ) {
         said.push(
           `earliest presentation time ${l.entry.ept} ms, the media ${record.eptMs.join(' or ')} ms`,
         )
@@ -1093,7 +1173,7 @@ function signatureOf(state: CmafTrackState): string {
 
 /** What the track's problems take from one copy of an object. */
 function readingOf(r: CmafObjectRecord): string {
-  return JSON.stringify([r.payloadLength, r.trackIds, r.findings, r.sap, r.sync, r.eptMs, r.frameMismatch])
+  return JSON.stringify([r.payloadLength, r.trackIds, r.findings, r.sap, r.sync, r.eptMs, r.eptFloorMs, r.frameMismatch])
 }
 
 const hexes = new WeakMap<Uint8Array, string>()
@@ -1160,6 +1240,9 @@ export function initText(init: CmafInit): string {
       return `header ${init.size} bytes${tracks ? ` · ${tracks}` : ''}`
     }
     case 'none':
+      if (init.reason === 'property') {
+        return `header in Track property 0x${init.type.toString(16).toUpperCase().padStart(2, '0')}, not recorded`
+      }
       return init.reason === 'other-draft-field'
         ? `header given in ${init.field}, which its draft does not define`
         : 'no header in the catalog'
@@ -1217,11 +1300,17 @@ export function useSessionCmaf(
   getDatagramGroupData: (sessionId: string, groupKey: string) => Promise<Uint8Array | null>,
 ): SessionCmafView {
   const revision = shallowRef(0)
-  const reader = computed(() => readerFor(session()))
+  const properties = computed(() => sessionProperties(session()))
+  const reader = (): SessionCmaf => {
+    const r = readerFor(session())
+    r.properties = properties.value
+    r.draft = session().draft
+    return r
+  }
 
   const due = computed(() => {
     void revision.value
-    return reader.value
+    return reader()
       .sync(session(), packaging())
       .map((r) => `${r.source}:${r.closed}:${r.target}`)
       .join('|')
@@ -1241,7 +1330,7 @@ export function useSessionCmaf(
       do {
         again = false
         const s = session()
-        const r = reader.value
+        const r = reader()
         const before = r.revision
         for (const ref of r.sync(s, packaging())) {
           if (stopped) return
@@ -1272,11 +1361,11 @@ export function useSessionCmaf(
 
   const trackState = (track: TrackEntry) => {
     void revision.value
-    return reader.value.trackState(track, packaging())
+    return reader().trackState(track, packaging())
   }
   const timelineState = (track: TrackEntry) => {
     void revision.value
-    return reader.value.timelineState(track, packaging())
+    return reader().timelineState(track, packaging())
   }
 
   return {
@@ -1292,11 +1381,11 @@ export function useSessionCmaf(
     },
     problems: computed(() => {
       void revision.value
-        return reader.value.problems(session().tracks.values(), packaging(), session().draft)
+      return reader().problems(session().tracks.values(), packaging(), session().draft)
     }),
     objectView: (source, obj, data, state) =>
-      reader.value.objectView(source, obj, data, state),
+      reader().objectView(source, obj, data, state),
     timelineView: (source, obj, data, state) =>
-      reader.value.timelineView(source, obj, data, state),
+      reader().timelineView(source, obj, data, state),
   }
 }

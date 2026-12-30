@@ -66,9 +66,10 @@ const items = computed(() =>
   }),
 )
 
-const describes = computed(() =>
-  props.state.depends.length === 0 ? null : props.state.depends.join(', '),
-)
+const describes = computed(() => {
+  const { depends, dependsGroups } = props.state
+  return [...depends, ...dependsGroups.map((g) => `render group ${g}`)].join(', ') || null
+})
 
 const draftLabel = computed(() => {
   const d = props.state.kind === 'sap' ? props.state.draft : props.state.timelineDraft
@@ -195,6 +196,9 @@ function dataText(data: unknown): string {
                 </tbody>
               </table>
             </template>
+            <p v-if="view.kind === 'invalid' && view.reason" class="muted">
+              Can't be decompressed: {{ view.reason }}.
+            </p>
             <ul v-if="view.problems.length > 0" class="timeline-problems">
               <li
                 v-for="(p, i) in view.problems"

@@ -3,6 +3,7 @@ import { LibraryError, type LibraryClient } from '@/src/account/library'
 import type { AccountView, OrgSummary } from '@/src/account/messages'
 import type { Trace } from '@moqtap/trace'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { catalogTracksOf } from '../catalogs'
 import { DEFAULT_SHARE_CONTENT } from '../redact-trace'
 import {
   requestDataCollection,
@@ -118,6 +119,7 @@ async function run(consent: Promise<boolean>) {
             .filter((s) => s.isControl)
             .map((s) => BigInt(s.streamId)),
         ),
+        catalogs: catalogTracksOf(props.session),
         orgId: org.value!.id,
         title: title.value.trim() === '' ? null : title.value.trim(),
         audience: audience.value === 'link' ? { kind: 'link', days: days.value } : { kind: 'org' },

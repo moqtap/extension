@@ -5,7 +5,7 @@
 
 import type { CreatedShare, LibraryClient, UploadedTrace } from '@/src/account/library'
 import { type Trace, writeMoqtrace } from '@moqtap/trace'
-import { redactTrace, type ShareContent } from './redact-trace'
+import { type CatalogTracks, redactTrace, type ShareContent } from './redact-trace'
 
 export type Audience = { readonly kind: 'link'; readonly days: number } | { readonly kind: 'org' }
 
@@ -15,6 +15,8 @@ export interface ShareRequest {
   readonly content: ShareContent
   /** Ids of the session's control and request streams. */
   readonly controlStreams: ReadonlySet<bigint>
+  /** The session's catalog tracks. */
+  readonly catalogs?: CatalogTracks
   readonly orgId: string
   readonly title: string | null
   readonly audience: Audience
@@ -31,7 +33,13 @@ export async function shareTrace(
   progress: (step: 'uploading' | 'sharing') => void = () => {},
 ): Promise<ShareResult> {
   const bytes = writeMoqtrace(
-    await redactTrace(req.trace, req.content, req.draft, req.controlStreams),
+    await redactTrace(
+      req.trace,
+      req.content,
+      req.draft,
+      req.controlStreams,
+      req.catalogs,
+    ),
   )
   progress('uploading')
   const trace = await library.upload(req.orgId, bytes, req.title)

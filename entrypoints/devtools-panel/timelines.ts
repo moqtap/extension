@@ -3,12 +3,13 @@
  * in the panel. A track is a timeline when the session's catalogs agree on
  * packaging "mediatimeline" (msf 7) or "eventtimeline" (msf 8); an event
  * timeline is a SAP type timeline when they also agree on
- * eventType "org.ietf.moq.cmsf.sap" (cmsf 3.6.1). A media timeline template
+ * eventType "org.ietf.moq.cmsf.sap" (cmsf 3.6.1, cmsf-02 3.8.1). A media timeline template
  * is read from the catalog entry of a track of any packaging (msf-01 5.2.15).
  */
 
 import type { CatalogDraft } from '@moqtap/media/catalog'
 import type { CmsfDraft } from '@moqtap/media/cmaf'
+import type { MsfCompression } from '@moqtap/media/compression'
 import {
   type EventRecord,
   type MediaTimelineRecord,
@@ -37,6 +38,7 @@ import {
   type TrackPackaging,
 } from './catalogs'
 import type { SourceUndecodable } from './loc'
+import { compressionKey } from './msf-properties'
 import { timelinePackaging } from './packaging'
 import { makeProblem, mediaSpec, type PanelProblem, trackSubject } from './problems'
 import type { TrackEntry } from './use-inspector'
@@ -50,7 +52,7 @@ export function cmsfDraftOf(described: TrackPackaging | undefined): CmsfDraft | 
   const drafts = [...catalogDrafts(described)]
   if (drafts.length !== 1) return null
   const d = drafts[0]
-  return d === 'cmsf-00' || d === 'cmsf-01' ? d : null
+  return d === 'cmsf-00' || d === 'cmsf-01' || d === 'cmsf-02' ? d : null
 }
 
 /**
@@ -63,6 +65,8 @@ const TIMELINE_BASIS: Record<CatalogDraft, { draft: TimelineDraft | null; sectio
   'msf-01': { draft: 'msf-01', section: 'MSF-01 8.1' },
   'cmsf-00': { draft: null, section: 'CMSF-00 3.6.1' },
   'cmsf-01': { draft: 'msf-01', section: 'MSF-01 8.1' },
+  'msf-02': { draft: 'msf-02', section: 'MSF-02 8.2' },
+  'cmsf-02': { draft: 'msf-02', section: 'MSF-02 8.2' },
 }
 
 /** The MSF draft whose timeline rules the catalogs follow, when one. */
@@ -88,20 +92,26 @@ function sectionRefs(text: string, keyword: SpecRef['keyword']): SpecRef[] {
   }))
 }
 
-/** Only msf-01 5.2.15 defines `template`, and cmsf-01 builds on msf-01. */
-const TEMPLATE_DRAFTS = new Set<CatalogDraft>(['msf-01', 'cmsf-01'])
+/** The MSF draft that defines `template` (msf-01 5.2.15, msf-02 5.2.16) for each catalog draft. */
+const TEMPLATE_DRAFTS: Partial<Record<CatalogDraft, TimelineDraft>> = {
+  'msf-01': 'msf-01',
+  'cmsf-01': 'msf-01',
+  'msf-02': 'msf-02',
+  'cmsf-02': 'msf-02',
+}
 
 /** The media timeline template the catalogs agree on for a track of any packaging, read; null when none. */
 export function templateOf(
   described: TrackPackaging | undefined,
 ): ParsedMediaTimelineTemplate | null {
-  const drafts = catalogDrafts(described)
-  if (drafts.size === 0 || ![...drafts].every((d) => TEMPLATE_DRAFTS.has(d))) return null
+  const drafts = new Set([...catalogDrafts(described)].map((d) => TEMPLATE_DRAFTS[d]))
+  const [draft] = drafts
+  if (drafts.size !== 1 || draft === undefined) return null
   const text = agreedValue(described, (t) =>
     t.raw.template === undefined ? null : JSON.stringify(t.raw.template),
   )
   if (typeof text !== 'string') return null
-  return parseMediaTimelineTemplate(JSON.parse(text))
+  return parseMediaTimelineTemplate(JSON.parse(text), { draft })
 }
 
 export interface TimelineState {
@@ -116,6 +126,10 @@ export interface TimelineState {
   namespace: string
   /** The tracks it describes (msf 7.2, 8.2) */
   depends: string[]
+  /** msf-02: the render groups it describes (7.2) */
+  dependsGroups: number[]
+  /** msf-02: how its track's properties say its objects are compressed (12.1.1) */
+  compression: MsfCompression | null
   /** The eventType the catalogs agree on */
   eventType: string | null
   /** Objects read so far */
@@ -132,6 +146,7 @@ export function timelineStateOf(
   track: TrackEntry,
   key: TrackKey,
   described: TrackPackaging | undefined,
+  compression: MsfCompression | null = null,
 ): Omit<TimelineState, 'objectCount' | 'undecodable'> | null {
   const packaging = timelinePackaging(described)
   if (!packaging) return null
@@ -142,7 +157,9 @@ export function timelineStateOf(
       : eventType === SAP_TIMELINE_EVENT_TYPE
         ? 'sap'
         : 'event'
-  const depends = new Set(described?.claims.map((c) => c.track.depends.join('\u0000')))
+  const depends = new Set(
+    described?.claims.map((c) => JSON.stringify([c.track.depends, c.track.dependsRenderGroups])),
+  )
   return {
     key,
     kind,
@@ -152,19 +169,22 @@ export function timelineStateOf(
     namespace: namespaceText(track.trackNamespace),
     // Catalogs that disagree on depends leave the described track open.
     depends: depends.size === 1 ? (described?.track.depends ?? []) : [],
+    dependsGroups: depends.size === 1 ? (described?.track.dependsRenderGroups ?? []) : [],
+    compression,
     eventType,
   }
 }
 
 export function timelineSignature(state: TimelineState): string {
-  return `timeline|${state.kind}|${state.draft ?? ''}|${state.timelineDraft ?? ''}|${state.timelineSection}`
+  return `timeline|${state.kind}|${state.draft ?? ''}|${state.timelineDraft ?? ''}|${state.timelineSection}|${compressionKey(state.compression)}`
 }
 
 export type { TimelineProblem }
 
 /** One timeline object, read. */
 export type TimelineObjectView =
-  | { kind: 'invalid'; problems: TimelineProblem[] }
+  /** `reason` says why a compressed payload does not decompress */
+  | { kind: 'invalid'; problems: TimelineProblem[]; reason?: string }
   | { kind: 'media'; records: MediaTimelineRecord[]; problems: TimelineProblem[] }
   | { kind: 'event'; records: EventRecord[]; problems: TimelineProblem[] }
   | {

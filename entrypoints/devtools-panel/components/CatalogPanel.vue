@@ -104,6 +104,8 @@ const DRAFT_LABELS: Record<string, string> = {
   'msf-01': 'MSF-01',
   'cmsf-00': 'CMSF-00',
   'cmsf-01': 'CMSF-01',
+  'msf-02': 'MSF-02',
+  'cmsf-02': 'CMSF-02',
 }
 
 const draftLabel = computed(() => {
@@ -112,7 +114,7 @@ const draftLabel = computed(() => {
   return drafts.length ? drafts.map((d) => DRAFT_LABELS[d] ?? d).join(' or ') : null
 })
 
-/** `tracks` always, and MSF-01 `publishTracks` when the catalog has any. */
+/** `tracks` always, and `publishTracks` when the catalog has any. */
 const trackLists = computed(() => {
   const lists = [{ title: 'Tracks', tracks: props.catalog.tracks }]
   if (props.catalog.publishTracks.length > 0) {
@@ -147,8 +149,20 @@ function trackTitle(track: CatalogTrack): string {
   if (track.lang) parts.push(`lang ${track.lang}`)
   if (track.renderGroup != null) parts.push(`render group ${track.renderGroup}`)
   if (track.altGroup != null) parts.push(`alt group ${track.altGroup}`)
-  if (track.depends.length > 0)
-    parts.push(`depends ${track.depends.join(', ')}`)
+  const depends = [
+    ...track.depends,
+    ...track.dependsRenderGroups.map((g) => `render group ${g}`),
+  ]
+  if (depends.length > 0) parts.push(`depends ${depends.join(', ')}`)
+  if (track.streamMapping) parts.push(`stream mapping ${track.streamMapping}`)
+  if (track.accessibleWindowTime != null)
+    parts.push(`accessible window ${track.accessibleWindowTime} ms`)
+  if (track.keyframeSpacing != null)
+    parts.push(`keyframe spacing ${track.keyframeSpacing}`)
+  if (track.initProperty)
+    parts.push(
+      `init in ${track.initProperty.scope} property 0x${track.initProperty.type.toString(16).toUpperCase().padStart(2, '0')}`,
+    )
   if (track.initData) parts.push(`init ${formatBytes(track.initData.length)}`)
   if (track.encryptionScheme)
     parts.push(`encrypted (${track.encryptionScheme})`)

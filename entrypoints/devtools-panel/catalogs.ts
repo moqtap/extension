@@ -1,7 +1,8 @@
 /**
  * MSF and CMSF catalogs, read in the panel. A catalog is the JSON on a track
  * named "catalog" (msf-00 5, msf-01 5), one independent catalog or delta per
- * object. One catalog per (namespace, name): a subscription and its joining
+ * object; from msf-02 also on a track a catalog declares with packaging
+ * "catalog". One catalog per (namespace, name): a subscription and its joining
  * FETCH are one sequence, merged by Group and Object ID (msf-01 5).
  */
 
@@ -27,6 +28,16 @@ import {
   toRaw,
   watch,
 } from 'vue'
+import {
+  compressionKey,
+  inflateBudget,
+  sessionProperties,
+  trackCompression,
+  type TrackProperties,
+  type UnpackedPayload,
+  unpackPayload,
+} from './msf-properties'
+import type { CatalogTracks } from './redact-trace'
 import { readStream, type UndecodableRun } from './stream-framing'
 import { heldTitle, sentence } from './undecodable-stream'
 import { trackDirection } from './alias-tracks'
@@ -154,13 +165,22 @@ export function locateTrackStreams(
   return found
 }
 
-/** Every data stream of `session` whose track is a catalog track. */
+/** Whether a track is a catalog: by its name, or because a catalog declares it as one. */
+function isCatalog(track: TrackEntry, declared: ReadonlySet<TrackKey>): boolean {
+  return isCatalogTrackName(track.trackName) || declared.has(registryTrackKey(track))
+}
+
+/**
+ * Every data stream of `session` whose track is a catalog track; `declared`
+ * holds the tracks catalogs declare as catalogs.
+ */
 export function locateCatalogStreams(
   session: Pick<SessionEntry, 'streams' | 'tracks'>,
+  declared: ReadonlySet<TrackKey> = new Set(),
 ): CatalogStreamRef[] {
   const refs: CatalogStreamRef[] = []
   for (const { stream, track, kind, id } of locateTrackStreams(session, (t) =>
-    isCatalogTrackName(t.trackName),
+    isCatalog(t, declared),
   )) {
     const namespace = namespaceText(track.trackNamespace)
     refs.push({
@@ -189,8 +209,9 @@ export type CatalogObjectProblem = CatalogProblem
  *
  * - `applied`: it changed the catalog
  * - `refused`: it broke a rule that binds the reader; the catalog stayed as it was
- * - `skipped`: a delta with nothing to apply to, because the independent
- *   catalog its Group starts with was not recorded
+ * - `skipped`: not read: a delta with nothing to apply to, because the
+ *   independent catalog its Group starts with was not recorded, or a catalog
+ *   of a later draft, or a delta to one
  */
 export type CatalogObjectOutcome = 'applied' | 'refused' | 'skipped'
 
@@ -225,7 +246,7 @@ export interface CatalogView {
   state: CatalogState
   /** The tracks it declares, normalised */
   tracks: CatalogTrack[]
-  /** MSF-01 `publishTracks`: tracks the catalog asks to be published */
+  /** `publishTracks`, from MSF-01 on: tracks the catalog asks to be published */
   publishTracks: CatalogTrack[]
   /** Every object read, in Group and Object order */
   objects: CatalogObjectRecord[]
@@ -316,6 +337,8 @@ class CatalogLog {
   state: CatalogState
   /** Group of the independent catalog `state` rests on; null before one */
   private baseGroup: number | null = null
+  /** Objects whose payload does not decompress, and why */
+  readonly packed: string[] = []
   /** Groups whose deltas had no independent catalog to apply to */
   readonly missingBase = new Set<number>()
   readonly streamIds = new Set<number>()
@@ -329,21 +352,29 @@ class CatalogLog {
     this.state = createCatalogState({ catalogNamespace: namespace })
   }
 
-  /** Add one object's payload. False when the track already had it. */
+  /**
+   * Add one object's payload, decompressed, with its size as sent. False when
+   * the track already had it.
+   */
   add(
     streamId: number,
     groupId: number,
     subgroupId: number,
     objectId: number,
-    payload: Uint8Array,
+    unpacked: UnpackedPayload,
+    size: number,
   ): boolean {
     this.streamIds.add(streamId)
     // A subscription and its joining FETCH deliver the same objects.
     const id = `${groupId}:${objectId}`
     if (this.ids.has(id)) return false
     this.ids.add(id)
+    if ('reason' in unpacked) {
+      this.packed.push(`Object ${objectId} of group ${groupId} can't be read: ${unpacked.reason}.`)
+      return true
+    }
 
-    const parsed = parseCatalog(payload, { catalogNamespace: this.namespace })
+    const parsed = parseCatalog(unpacked.bytes, { catalogNamespace: this.namespace })
     const readProblems: CatalogObjectProblem[] = [
       // The draft badge shows every candidate draft.
       ...parsed.problems.filter((p) => p.category !== 'ambiguous_draft'),
@@ -359,7 +390,7 @@ class CatalogLog {
       subgroupId,
       objectId,
       streamId,
-      size: payload.length,
+      size,
       kind: parsed.kind,
       draft: parsed.draft,
       outcome: 'skipped',
@@ -394,7 +425,9 @@ class CatalogLog {
 
   private apply(entry: Entry): void {
     const { parsed } = entry
-    if (parsed.kind === 'delta') {
+    entry.draft = parsed.draft
+    // The deltas of a catalog this reader does not support are not read.
+    if (parsed.kind === 'delta' && this.state.laterVersion === undefined) {
       // A delta applies only to the independent catalog starting its own
       // Group (msf-00 5, msf-01 5).
       if (this.baseGroup !== entry.groupId) {
@@ -408,10 +441,23 @@ class CatalogLog {
       }
     }
     const update = applyCatalogObject(this.state, parsed)
-    entry.problems = [...entry.readProblems, ...update.problems]
-    entry.outcome = update.applied ? 'applied' : 'refused'
+    this.state = update.state
+    const { rereadAs } = update
+    if (rereadAs === undefined) {
+      entry.problems = [...entry.readProblems, ...update.problems]
+    } else {
+      // Read again by the rules of the catalog it applies to, which replaces
+      // what its shape alone said.
+      entry.draft = rereadAs.length === 1 ? rereadAs[0]! : null
+      entry.problems = [
+        ...checkCatalogObjectPlacement({ ...entry, independent: false }, rereadAs),
+        ...update.problems.filter((p) => p.category !== 'ambiguous_draft'),
+      ]
+    }
+    const later = entry.problems.some((p) => p.id === 'catalog.root.version.later')
+    entry.outcome = update.applied ? 'applied' : later ? 'skipped' : 'refused'
     if (update.applied) {
-      this.state = update.state
+      if (parsed.kind === 'delta') entry.draft ??= update.state.draft
       if (parsed.kind === 'independent') this.baseGroup = entry.groupId
     }
   }
@@ -450,6 +496,10 @@ export class SessionCatalogs {
   private readonly logs = new Map<TrackKey, CatalogLog>()
   private readonly progress = new Map<number, StreamProgress>()
   private pausedSeen = false
+  /** The compression each track's objects were read under */
+  private readonly compression = new Map<TrackKey, string>()
+  private properties: TrackProperties = new Map()
+  private readonly inflated = inflateBudget()
   private cache: CatalogView[] | null = null
   /** Bumped whenever what {@link views} returns may have changed */
   revision = 0
@@ -461,8 +511,23 @@ export class SessionCatalogs {
    */
   sync(
     session: Pick<SessionEntry, 'streams' | 'tracks' | 'streamRecording'>,
+    properties: TrackProperties = new Map(),
   ): CatalogStreamRef[] {
     let changed = false
+    this.properties = properties
+    // A stream may arrive before the message that says it is compressed.
+    for (const [key, log] of this.logs) {
+      const readAs = this.compression.get(key)
+      const now = compressionKey(trackCompression(properties.get(key)))
+      if (readAs === undefined || readAs === now) continue
+      this.compression.delete(key)
+      this.logs.set(key, new CatalogLog(key, log.namespace, log.name))
+      for (const [streamId, p] of this.progress) {
+        if (p.key === key && session.streams.has(streamId)) this.progress.delete(streamId)
+      }
+      changed = true
+    }
+    const declared = this.declared()
 
     if (session.streamRecording === false && !this.pausedSeen) {
       this.pausedSeen = true
@@ -471,7 +536,7 @@ export class SessionCatalogs {
 
     // Listed before any of its data arrives.
     for (const track of session.tracks.values()) {
-      if (!isCatalogTrackName(track.trackName)) continue
+      if (!isCatalog(track, declared)) continue
       const namespace = namespaceText(track.trackNamespace)
       const key = trackKey(namespace, track.trackName)
       if (!this.logs.has(key)) {
@@ -481,7 +546,7 @@ export class SessionCatalogs {
     }
 
     const toRead: CatalogStreamRef[] = []
-    for (const ref of locateCatalogStreams(session)) {
+    for (const ref of locateCatalogStreams(session, declared)) {
       let p = this.progress.get(ref.streamId)
       if (!p) {
         p = {
@@ -556,6 +621,8 @@ export class SessionCatalogs {
       })
     }
 
+    const compression = trackCompression(this.properties.get(ref.key))
+    this.compression.set(ref.key, compressionKey(compression))
     const objects = framing.objects
     let i = p.consumed
     for (; i < objects.length; i++) {
@@ -570,7 +637,8 @@ export class SessionCatalogs {
         groupId,
         subgroupId,
         obj.objectId,
-        data.subarray(obj.payloadOffset, end),
+        unpackPayload(data, obj, draft, compression, this.inflated),
+        obj.payloadLength,
       )
     }
     p.consumed = i
@@ -578,6 +646,18 @@ export class SessionCatalogs {
     log.streamIds.add(ref.streamId)
     log.settle()
     this.touch()
+  }
+
+  /** The tracks MSF-02 catalogs declare with packaging "catalog" (msf-02 5.2.4). */
+  declared(): Set<TrackKey> {
+    const keys = new Set<TrackKey>()
+    for (const view of this.views()) {
+      if (view.state.document?.version !== 'draft-02') continue
+      for (const track of [...view.tracks, ...view.publishTracks]) {
+        if (track.packaging === 'catalog') keys.add(trackKey(track.namespace, track.name))
+      }
+    }
+    return keys
   }
 
   /** Every catalog track of the session, in the order they were found. */
@@ -638,6 +718,7 @@ export class SessionCatalogs {
         )
       }
     }
+    unreadable.push(...log.packed)
     for (const group of log.missingBase) {
       missing.push(
         `The independent catalog that starts group ${group} was not recorded.`,
@@ -789,6 +870,8 @@ export function packagingLabel(packaging: string | null): string | null {
       return 'media timeline'
     case 'eventtimeline':
       return 'event timeline'
+    case 'catalog':
+      return 'catalog'
     case 'moqlog':
       return 'log'
     case 'moqmetrics':
@@ -820,6 +903,20 @@ export function trackSummary(track: CatalogTrack): string {
 
 /** One reader per session, so returning to its view does not parse again. */
 const readers = new WeakMap<SessionEntry, SessionCatalogs>()
+
+/** The aliases and request ids of a session's catalog tracks, those its catalogs declare included. */
+export function catalogTracksOf(session: SessionEntry): CatalogTracks {
+  const raw = toRaw(session)
+  const declared = readers.get(raw)?.declared() ?? new Set<TrackKey>()
+  const aliases = new Set<bigint>()
+  const requests = new Set<bigint>()
+  for (const [id, track] of raw.tracks) {
+    if (!isCatalog(track, declared)) continue
+    if (track.trackAlias != null) aliases.add(BigInt(track.trackAlias))
+    if (/^\d+$/.test(id)) requests.add(BigInt(id))
+  }
+  return { aliases, requests }
+}
 
 function readerFor(session: SessionEntry): SessionCatalogs {
   const raw = toRaw(session)
@@ -854,15 +951,21 @@ export function useSessionCatalogs(
   const revision = shallowRef(0)
   const reader = computed(() => readerFor(session()))
 
+  const properties = computed(() => sessionProperties(session()))
+
   /** Everything a catalog read depends on, so other chunks do not fire it. */
   const signature = computed(() => {
+    void revision.value
     const s = session()
+    const declared = reader.value.declared()
     const parts: string[] = [s.sessionId, String(s.streamRecording !== false)]
-    for (const ref of locateCatalogStreams(s)) {
+    for (const ref of locateCatalogStreams(s, declared)) {
       parts.push(`${ref.streamId}:${ref.key}:${ref.byteCount}:${ref.closed}`)
     }
     for (const track of s.tracks.values()) {
-      if (isCatalogTrackName(track.trackName)) parts.push(track.subscribeId)
+      if (!isCatalog(track, declared)) continue
+      const compression = trackCompression(properties.value.get(registryTrackKey(track)))
+      parts.push(`${track.subscribeId}:${compressionKey(compression)}`)
     }
     return parts.join('|')
   })
@@ -887,7 +990,7 @@ export function useSessionCatalogs(
         const r = reader.value
         let failed = false
         let seen = r.revision
-        const toRead = r.sync(s)
+        const toRead = r.sync(s, properties.value)
         if (r.revision !== seen) revision.value++
         for (const ref of toRead) {
           if (stopped) return

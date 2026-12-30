@@ -63,9 +63,10 @@ and fragment of the session URL) unless you include them, and uploads it to
 gzip-compressed ones too, always lose their content keys (`trackBaseKey`), and
 lose their credentials (`token`, `authInfo`, and the query and fragment of
 connection and DRM system URLs) unless you include authorization. A payload
-that may hold either but cannot be read is left out. Firefox asks for data
-collection consent the first time you share, and again the first time you
-include authorization.
+that may hold either but cannot be read is left out. Without payloads, event
+timeline header data and CMAF headers in track and object properties are
+blanked too. Firefox asks for data collection consent the first time you share,
+and again the first time you include authorization.
 
 Sign-in goes through `app.moqtap.com` with an OAuth authorization code and
 PKCE. The bridge content script relays the result only from
