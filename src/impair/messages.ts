@@ -1,6 +1,6 @@
 /**
  * Messages that carry a tab's CLI route between the background and the page
- * hook. The bridge content script relays them unchanged.
+ * hook. The bridge content script relays the answer to pages that need it.
  */
 
 import { IMPAIR_FAILURES, type ImpairFailure } from '@/src/cli/messages'
@@ -25,6 +25,8 @@ export interface TabAnswer {
 export interface TabAnswerMsg {
   readonly type: 'impair:tab'
   readonly answer: TabAnswer
+  /** The document may have started with the flag, and so wait for an answer. */
+  readonly flagged: boolean
 }
 
 /**
@@ -71,7 +73,7 @@ export function isTabAnswer(v: unknown): v is TabAnswer {
 }
 
 export function isTabAnswerMsg(v: unknown): v is TabAnswerMsg {
-  return typeof v === 'object' && v !== null && (v as TabAnswerMsg).type === 'impair:tab' && isTabAnswer((v as TabAnswerMsg).answer)
+  return typeof v === 'object' && v !== null && (v as TabAnswerMsg).type === 'impair:tab' && isTabAnswer((v as TabAnswerMsg).answer) && typeof (v as TabAnswerMsg).flagged === 'boolean'
 }
 
 export function isImpairPageMsg(v: unknown): v is ImpairPageMsg {

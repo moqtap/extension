@@ -42,8 +42,8 @@ export function startCli(sendToFrame: (tabId: number, frameId: number, msg: TabA
   return impair
 }
 
-/** Registers `impair-flag.js` in every frame while `any`, so documents wait for their tab's answer. */
-async function setFlag(any: boolean): Promise<void> {
+/** Registers `impair-flag.js` in every frame while `any`, so documents wait for their tab's answer; whether it was registered. */
+async function setFlag(any: boolean): Promise<boolean> {
   const registered = await browser.scripting.getRegisteredContentScripts({ ids: [FLAG_SCRIPT_ID] })
   if (any && registered.length === 0) {
     await browser.scripting.registerContentScripts([
@@ -61,4 +61,5 @@ async function setFlag(any: boolean): Promise<void> {
   } else if (!any && registered.length > 0) {
     await browser.scripting.unregisterContentScripts({ ids: [FLAG_SCRIPT_ID] })
   }
+  return registered.length > 0
 }

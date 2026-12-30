@@ -1,10 +1,10 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { KeyValueArea } from '@/src/account/stores'
 import type { SessionFailure, TabImpairment } from '@/src/cli/messages'
 import type { CliTab, Profile, Refusal } from '@/src/cli/protocol'
 import type { CliTarget, CreateError, SwitchResult } from '@/src/cli/service'
 import { impairmentProblem } from '@/entrypoints/devtools-panel/cli-copy'
-import { ImpairManager, LEASE_MS, PROFILES_KEY, type ImpairCli } from './manager'
+import { FLAG_GRACE_MS, ImpairManager, LEASE_MS, PROFILES_KEY, type ImpairCli } from './manager'
 import type { TabAnswerMsg } from './messages'
 
 const CERT = 'B'.repeat(43)
@@ -117,13 +117,14 @@ const settle = async () => {
 }
 
 function setup(
-  opts: { cli?: FakeCli; store?: ReturnType<typeof memoryArea>; closed?: Set<number>; flagFails?: () => boolean } = {},
+  opts: { cli?: FakeCli; store?: ReturnType<typeof memoryArea>; closed?: Set<number>; flagFails?: () => boolean; flagged?: boolean } = {},
 ) {
   const cli = opts.cli ?? new FakeCli()
   const store = opts.store ?? memoryArea()
   const closed = opts.closed ?? new Set<number>()
   const sent: { tabId: number; frameId: number; msg: TabAnswerMsg }[] = []
   const flags: boolean[] = []
+  let registered = opts.flagged ?? false
   const ticks: (() => void)[] = []
   let owners = 0
   const manager = new ImpairManager({
@@ -141,6 +142,9 @@ function setup(
       if (opts.flagFails?.()) throw new Error('refused')
       cli.log.push(`flag ${any}`)
       flags.push(any)
+      const was = registered
+      registered = any
+      return was
     },
   })
   const tabs: TabImpairment[] = []
@@ -158,6 +162,44 @@ const routeOf = (cli: FakeCli, n: number) => ({
   port: 50000 + n,
   token: `k${n}`.padEnd(22, '0'),
   certHash: CERT,
+})
+
+describe('the flag a frame is answered with', () => {
+  const flaggedAt = (s: ReturnType<typeof setup>) => s.sent.at(-1)!.msg.flagged
+
+  it('is off when no tab had a profile, also after a restart', async () => {
+    const s = setup()
+    s.manager.frameConnected(7, 0)
+    await settle()
+    expect(flaggedAt(s)).toBe(false)
+  })
+
+  it('is on while any tab has a profile, and for a while after', async () => {
+    const s = setup()
+    await s.manager.setProfile(1, G3, '3G')
+    s.manager.frameConnected(7, 0)
+    await settle()
+    expect(flaggedAt(s)).toBe(true)
+    const now = vi.spyOn(Date, 'now')
+    const t = Date.now()
+    now.mockReturnValue(t)
+    await s.manager.tabRemoved(1)
+    s.manager.frameConnected(7, 0)
+    await settle()
+    expect(flaggedAt(s)).toBe(true)
+    now.mockReturnValue(t + FLAG_GRACE_MS)
+    s.manager.frameConnected(7, 0)
+    await settle()
+    expect(flaggedAt(s)).toBe(false)
+    now.mockRestore()
+  })
+
+  it('is on after a restart that removed a leftover flag', async () => {
+    const s = setup({ flagged: true })
+    s.manager.frameConnected(7, 0)
+    await settle()
+    expect(flaggedAt(s)).toBe(true)
+  })
 })
 
 describe('ImpairManager', () => {

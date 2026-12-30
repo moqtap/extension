@@ -1,7 +1,7 @@
 /**
  * Content script bridge — runs in ISOLATED world.
  *
- * Two responsibilities:
+ * Responsibilities:
  * 1. Relays intercepted WebTransport events from MAIN world content script
  *    to the background service worker via a persistent port.
  * 2. Listens for activation signal from background (when a DevTools panel
@@ -28,6 +28,7 @@ import { APP_ORIGIN } from '@/src/account/config'
 import { accountRelay } from '@/src/account/bridge-relay'
 import type { ContentToBackgroundMsg } from '@/src/messaging/types'
 import { bytesToBase64 } from '@/src/messaging/types'
+import { AnswerRelay } from '@/src/impair/answer-relay'
 import { isTabAnswerMsg, type TabAnswer } from '@/src/impair/messages'
 import { EXCLUSIONS_KEY, exclusionNotice } from '@/src/storage/worker-exclusions'
 
@@ -36,6 +37,8 @@ export default defineContentScript({
   allFrames: true,
   matchOriginAsFallback: true,
   runAt: 'document_start',
+  // Older copies are told by a DOM event; pages would only see the message.
+  noScriptStartedPostMessage: true,
 
   main() {
     // ── Relay this origin's exclusion verdict to MAIN world ──────────
@@ -75,7 +78,9 @@ export default defineContentScript({
       }, delay)
     }
 
-    function postAnswer(answer: TabAnswer) {
+    const answers = new AnswerRelay()
+    function postAnswer(answer: TabAnswer, flagged: boolean) {
+      if (!answers.needed(answer, flagged)) return
       window.postMessage({ source: 'moqtap-impair', answer }, '*')
     }
 
@@ -88,7 +93,7 @@ export default defineContentScript({
         // Nothing routes this tab any more, so its sessions connect directly.
         port = null
         teardown = true
-        postAnswer({ on: false, route: null })
+        postAnswer({ on: false, route: null }, false)
         return
       }
       reconnectAttempt = 0
@@ -98,7 +103,7 @@ export default defineContentScript({
         if (message?.type === 'activate-tab') {
           window.postMessage({ source: 'moqtap-activate' }, '*')
         } else if (isTabAnswerMsg(message)) {
-          postAnswer(message.answer)
+          postAnswer(message.answer, message.flagged)
         }
       })
 

@@ -17,6 +17,8 @@ import type { TabAnswer, TabAnswerMsg } from './messages'
 
 export const PROFILES_KEY = 'moqtap-impair-tabs'
 export const LEASE_MS = 10_000
+/** How long after the flag's removal a document that started with it may still connect. */
+export const FLAG_GRACE_MS = 10_000
 export const OFF_NAME = 'Off'
 
 export interface ImpairCli {
@@ -39,8 +41,8 @@ export interface ImpairDeps {
   readonly tabExists: (tabId: number) => Promise<boolean>
   readonly newOwner: () => string
   readonly every: (ms: number, fn: () => void) => () => void
-  /** Registers the script that makes new documents wait for their tab's answer, or removes it. */
-  readonly setFlag: (any: boolean) => Promise<void>
+  /** Registers the script that makes new documents wait for their tab's answer, or removes it; whether it was registered. */
+  readonly setFlag: (any: boolean) => Promise<boolean>
 }
 
 /** The tab port a tab holds at the CLI. */
@@ -113,6 +115,8 @@ export class ImpairManager {
   private stopLease: (() => void) | null = null
   private flagged: boolean | null = null
   private flagFailed = false
+  /** Until when a new frame may have started with the flag. */
+  private flagUntil = 0
   private readonly deferred = new Set<number>()
   private chain: Promise<unknown> = Promise.resolve()
   private ticking = false
@@ -476,7 +480,8 @@ export class ImpairManager {
       this.deferred.add(tabId)
       return
     }
-    this.deps.sendToFrame(tabId, frameId, { type: 'impair:tab', answer: this.answer(tabId) })
+    const flagged = this.flagged !== false || Date.now() < this.flagUntil
+    this.deps.sendToFrame(tabId, frameId, { type: 'impair:tab', answer: this.answer(tabId), flagged })
   }
 
   /** Retried by every tick until the browser takes it. */
@@ -484,7 +489,8 @@ export class ImpairManager {
     const any = [...this.profiles.values()].some((p) => !isOff(p.profile))
     if (any !== this.flagged) {
       try {
-        await this.deps.setFlag(any)
+        const was = await this.deps.setFlag(any)
+        if (was && !any) this.flagUntil = Date.now() + FLAG_GRACE_MS
         this.flagged = any
       } catch (err) {
         console.warn('[moqtap impair]', err)
