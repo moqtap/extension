@@ -478,10 +478,13 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onSettingsKey))
         dismissible
         @dismiss="missedDismissed = true"
       >
-        {{ missedConnections === 1 ? 'A connection' : `${missedConnections} connections` }} opened before
-        DevTools weren't captured.
+        {{
+          missedConnections === 1
+            ? "A connection opened before DevTools wasn't captured."
+            : `${missedConnections} connections opened before DevTools weren't captured.`
+        }}
         <button class="mq-btn--link inline-btn" @click="reloadPage">Reload the page</button>
-        to capture them.
+        to capture {{ missedConnections === 1 ? 'it' : 'them' }}.
       </Infobar>
       <Infobar v-if="workers?.late || workersPassed" kind="info">
         {{ workers?.late ? LATE_NOTICE : workersPassed }}
