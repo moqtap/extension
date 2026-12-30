@@ -73,7 +73,9 @@ import {
   loadDatagramGroupData,
 } from '@/src/storage/datagram-store'
 import { startAccount } from '@/src/account/browser-account'
-import { startCli } from '@/src/cli/browser-cli'
+import { setWorkerScript, startCli, workerScriptRegistered } from '@/src/cli/browser-cli'
+import { storageArea } from '@/src/account/stores'
+import { WorkerHook } from '@/src/workers/registration'
 import { openedSession, panelSessionOpened } from '@/src/messaging/session-opened'
 import { isImpairPageMsg } from '@/src/impair/messages'
 import {
@@ -1699,13 +1701,24 @@ export default defineBackground(() => {
   // can wake a stopped worker.
   startAccount()
   // The moqtap CLI's loopback bridge and tab impairment (src/cli, src/impair).
-  const impair = startCli((tabId, frameId, msg) => {
+  const toFrame = (tabId: number, frameId: number, msg: object) => {
     try {
       bridgePorts.get(tabId)?.get(frameId)?.postMessage(msg)
     } catch {
       // The frame is gone; its disconnect cleans up.
     }
+  }
+  const impair = startCli(toFrame, (any) => workers.setProfiles(any))
+  const workers = new WorkerHook({
+    store: storageArea(browser.storage.session),
+    setScript: setWorkerScript,
+    isRegistered: workerScriptRegistered,
+    standDown: (tabId, frameId) => toFrame(tabId, frameId, { type: 'stand-down' }),
+    hasProfile: (tabId) => impair.hasProfile(tabId),
+    frames: (tabId) => bridgePorts.get(tabId)?.keys() ?? [],
+    after: (ms, fn) => void setTimeout(fn, ms),
   })
+  impair.onTab((tab) => workers.recheck(tab.tabId))
 
   // Handle long-lived connections from bridge content scripts and DevTools panels
   browser.runtime.onConnect.addListener((port) => {
@@ -1732,6 +1745,7 @@ export default defineBackground(() => {
       // Port connection itself signals bridge:ready (page loaded/reloaded)
       handleBridgeReady(tabId, frameId)
       impair.frameConnected(tabId, frameId)
+      void impair.ready.then(() => workers.frameConnected(tabId, frameId))
 
       port.onMessage.addListener((message: ContentToBackgroundMsg) => {
         if (isImpairPageMsg(message)) {
@@ -1792,12 +1806,19 @@ export default defineBackground(() => {
     if (port.name !== 'moqtap-panel') return
 
     let connectedTabId: number | null = null
+    const panelGone = (tabId: number) => {
+      if (panelPorts.get(tabId) !== port) return
+      panelPorts.delete(tabId)
+      activatedTabs.delete(tabId)
+      workers.panelClosed(tabId)
+    }
 
     port.onMessage.addListener((msg: PanelToBackgroundMsg) => {
       switch (msg.type) {
         case 'panel:connect': {
           connectedTabId = msg.tabId
           panelPorts.set(msg.tabId, port)
+          void workers.panelOpened(msg.tabId)
 
           // Activate the tab's content script (start forwarding intercepted events)
           activateTab(msg.tabId)
@@ -1814,7 +1835,7 @@ export default defineBackground(() => {
 
         case 'panel:disconnect':
           if (connectedTabId !== null) {
-            panelPorts.delete(connectedTabId)
+            panelGone(connectedTabId)
             connectedTabId = null
           }
           break
@@ -1978,10 +1999,7 @@ export default defineBackground(() => {
     })
 
     port.onDisconnect.addListener(() => {
-      if (connectedTabId !== null) {
-        panelPorts.delete(connectedTabId)
-        activatedTabs.delete(connectedTabId)
-      }
+      if (connectedTabId !== null) panelGone(connectedTabId)
     })
   })
 
@@ -2007,5 +2025,6 @@ export default defineBackground(() => {
     bridgePorts.delete(tabId)
     activatedTabs.delete(tabId)
     void impair.tabRemoved(tabId)
+    workers.tabRemoved(tabId)
   })
 })

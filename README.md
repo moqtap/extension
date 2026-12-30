@@ -4,7 +4,7 @@ DevTools extension for inspecting WebTransport connections and MoQT protocol tra
 
 ## Features
 
-- Intercepts all WebTransport connections on a page (main thread, workers, and iframes)
+- Intercepts all WebTransport connections on a page (main thread and iframes, and workers when the page loads with the panel open)
 - Auto-detects MoQT from wire bytes, and the draft (07 through 23) from the negotiated `moqt-NN` protocol
 - Decodes control messages with full field display, error codes by name for the session's draft, and each response's time since its request
 - Problems tab: one row per problem on the session, a catalog track or a media track, with its severity, what was found and what the rule expects, the fix, where it was seen and the spec section. It covers control messages (error responses, requests left without a response, blocked or exhausted request IDs, GOAWAY, messages that do not decode, parameters the draft does not define), catalogs, catalogs that disagree on a track, media timeline templates, and LOC, CMAF and timeline objects. Filter by level; copy a row as text or JSON
@@ -81,9 +81,10 @@ in through a background tab, and signing out there signs it out.
 With `moqtap intercept --bridge` running, the **No impairment** button in the
 panel's toolbar sets a network profile for the inspected tab, from the profiles
 the CLI offers, and then shows its name. While a profile is set, every
-WebTransport session the tab opens, in workers too, goes through the CLI on its
-own impaired link, including sessions that offer `protocols` or pass
-`serverCertificateHashes`. Changing the profile switches them live, and the
+WebTransport session the tab opens goes through the CLI on its own impaired
+link, including sessions that offer `protocols` or pass
+`serverCertificateHashes`. Sessions in workers do too if the page loaded with
+the panel open or a profile set. Changing the profile switches them live, and the
 profile stays with the tab across reloads until the tab closes. Off leaves
 those sessions running unimpaired and sends new ones directly. The inspector
 shows each session under the URL the page opened.

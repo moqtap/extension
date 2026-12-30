@@ -7,13 +7,15 @@
  * 2. Listens for activation signal from background (when a DevTools panel
  *    connects) and forwards it to the MAIN world content script.
  * 3. Passes the tab's impairment answer (src/impair) to the MAIN world.
+ * 4. Tells a page with the worker hook to leave new workers alone while
+ *    nobody inspects its tab (src/workers).
  *
  * On exactly APP_ORIGIN it also relays the sign-in callback and the
  * signed-in / signed-out hint to the background (src/account/bridge-relay.ts
  * says what passes). It never receives anything back: tokens stay in the
  * background and the DevTools panel.
  *
- * Also tells the MAIN world, at startup, when this document's own origin is
+ * Also tells such a page, at startup, when this document's own origin is
  * on the worker exclusion list, so the content script can skip worker
  * wrapping there. Only that verdict is posted, never the list: every script
  * in the window can read what is posted to it (src/storage/worker-exclusions.ts).
@@ -30,6 +32,8 @@ import type { ContentToBackgroundMsg } from '@/src/messaging/types'
 import { bytesToBase64 } from '@/src/messaging/types'
 import { AnswerRelay } from '@/src/impair/answer-relay'
 import { isTabAnswerMsg, type TabAnswer } from '@/src/impair/messages'
+import { WorkerRelay } from '@/src/workers/bridge-relay'
+import { HOOK_EVENT, hookedBefore } from '@/src/workers/key'
 import { EXCLUSIONS_KEY, exclusionNotice } from '@/src/storage/worker-exclusions'
 
 export default defineContentScript({
@@ -41,6 +45,10 @@ export default defineContentScript({
   noScriptStartedPostMessage: true,
 
   main() {
+    const workers = new WorkerRelay((msg) => window.postMessage(msg, '*'))
+    window.addEventListener(HOOK_EVENT, () => workers.hook(), { once: true })
+    if (hookedBefore()) workers.hook()
+
     // ── Relay this origin's exclusion verdict to MAIN world ──────────
     // Async, but the MAIN world Proxy safety net handles Workers created
     // before it arrives. Nothing is posted for an origin that is not listed,
@@ -51,7 +59,7 @@ export default defineContentScript({
         .get(EXCLUSIONS_KEY)
         .then((result) => {
           const notice = exclusionNotice(result[EXCLUSIONS_KEY], origin)
-          if (notice !== null) window.postMessage(notice, origin)
+          if (notice !== null) workers.listed(notice)
         })
         .catch(() => {
           /* storage not available */
@@ -94,6 +102,7 @@ export default defineContentScript({
         port = null
         teardown = true
         postAnswer({ on: false, route: null }, false)
+        workers.standDown()
         return
       }
       reconnectAttempt = 0
@@ -101,7 +110,10 @@ export default defineContentScript({
       // Activation signals from background arrive on the same port
       port.onMessage.addListener((message: { type?: string }) => {
         if (message?.type === 'activate-tab') {
+          workers.activate()
           window.postMessage({ source: 'moqtap-activate' }, '*')
+        } else if (message?.type === 'stand-down') {
+          workers.standDown()
         } else if (isTabAnswerMsg(message)) {
           postAnswer(message.answer, message.flagged)
         }

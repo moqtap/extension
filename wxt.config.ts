@@ -68,8 +68,8 @@ export default defineConfig({
         : `WebTransport Inspector by moqtap (${env.mode})`,
     description:
       'DevTools extension for inspecting WebTransport connections and MoQT protocol traffic',
-    // scripting and host access: the impairment flag script (src/cli/browser-cli.ts),
-    // which runs where the content scripts already do.
+    // scripting and host access: the worker hook and the impairment flag
+    // (src/cli/browser-cli.ts), which run where the content scripts already do.
     permissions: ['storage', 'scripting'],
     host_permissions: ['<all_urls>'],
     devtools_page: 'devtools.html',

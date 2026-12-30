@@ -148,6 +148,12 @@ export class ImpairManager {
     }
   }
 
+  /** New sessions in the tab are impaired. */
+  hasProfile(tabId: number): boolean {
+    const p = this.profiles.get(tabId)
+    return p !== undefined && !isOff(p.profile)
+  }
+
   onTab(fn: (tab: TabImpairment) => void): () => void {
     this.listeners.add(fn)
     return () => this.listeners.delete(fn)

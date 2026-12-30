@@ -1,11 +1,13 @@
 /**
  * Content script — runs in MAIN world at document_start.
  *
- * Patches WebTransport and Worker/SharedWorker constructors immediately
- * (before any page JS runs) to intercept all WebTransport connections,
- * including those created inside workers. Intercepted events are buffered
- * until a DevTools panel activates this tab, at which point the buffer
- * is flushed and live forwarding begins.
+ * Patches WebTransport immediately (before any page JS runs) to intercept the
+ * page's connections, and provides the installer that patches Worker and
+ * SharedWorker for those inside workers. The background has it called
+ * (entrypoints/worker-hook.ts) while a panel is open or a tab has an
+ * impairment profile. Intercepted events are buffered until a DevTools panel
+ * activates this tab, at which point the buffer is flushed and live
+ * forwarding begins.
  *
  * Worker wrapping uses blob URLs with importScripts/import to inject the
  * WebTransport hook before the worker's own code runs. A Proxy-based
@@ -26,6 +28,8 @@ import { isImpairPageMsg, isTabAnswer, type WorkerImpairMsg } from '@/src/impair
 import { ANY_KEY } from '@/src/impair/flag'
 import { PageRoute, type WorkerLink } from '@/src/impair/page-route'
 import { checkUrl, decide, routeThroughCli, snapshotOptions } from '@/src/impair/route'
+import { answerHooked, HOOK_EVENT } from '@/src/workers/key'
+import { PageWorkers } from '@/src/workers/page-workers'
 import { sessionOpened } from '@/src/messaging/session-opened'
 import type { ContentToBackgroundMsg } from '@/src/messaging/types'
 
@@ -55,6 +59,8 @@ const pageRoute = new PageRoute(
   (msg) => forward(msg),
 )
 
+const pageWorkers = new PageWorkers()
+
 export default defineContentScript({
   matches: ['<all_urls>'],
   allFrames: true,
@@ -80,7 +86,9 @@ export default defineContentScript({
 
     window.addEventListener('message', (event) => {
       if (event.source !== window) return
+      if (event.data?.source === 'moqtap-stand-down') pageWorkers.standDown()
       if (event.data?.source !== 'moqtap-activate') return
+      pageWorkers.activate()
       if (activated) return
       activated = true
       flushBuffers()
@@ -96,10 +104,6 @@ export default defineContentScript({
 // ─── Bootstrap ────────────────────────────────────────────────────────
 
 function bootstrap() {
-  // The hook code that will be injected into workers (as a string).
-  const WORKER_HOOK_SOURCE = buildWorkerHookSource()
-
-  // 1. Patch WebTransport on the main thread
   installWebTransportHook(
     globalThis,
     (session) => {
@@ -173,8 +177,14 @@ function bootstrap() {
     },
   )
 
-  // 2. Patch Worker and SharedWorker constructors
-  patchWorkerConstructor(WORKER_HOOK_SOURCE)
+  // Sent before the page's first script runs, or not at all.
+  window.addEventListener(HOOK_EVENT, installWorkerHook, { once: true })
+}
+
+function installWorkerHook() {
+  if (!pageWorkers.hook()) return
+  answerHooked()
+  patchWorkerConstructor(buildWorkerHookSource())
 }
 
 // ─── Exclusion persistence ────────────────────────────────────────────
@@ -468,7 +478,7 @@ function patchWorkerConstructor(hookSource: string) {
     'securitypolicyviolation',
     (ev) => {
       if (!ev.isTrusted || ev.disposition !== 'enforce' || ev.blockedURI !== 'blob') return
-      if (ev.effectiveDirective !== 'worker-src' || exclusion.failedHere) return
+      if (ev.effectiveDirective !== 'worker-src' || pageWorkers.passes() || exclusion.failedHere) return
       addExclusion('', `${ev.effectiveDirective} blocks blob:`)
     },
     true,
@@ -478,6 +488,7 @@ function patchWorkerConstructor(hookSource: string) {
   if (NativeWorker) {
     replaceConstructor('Worker', NativeWorker, (args, newTarget, patched) => {
       const native = () => Reflect.construct(NativeWorker, args, newTarget === patched ? NativeWorker : newTarget)
+      if (pageWorkers.passes()) return native()
       const url = hookableUrl(args)
       // A subclass runs its methods on the worker itself, which the recovery proxy is not.
       if (url === null || newTarget !== patched) {
@@ -530,6 +541,7 @@ function patchWorkerConstructor(hookSource: string) {
     replaceConstructor('SharedWorker', NativeSharedWorker, (args, newTarget, patched) => {
       const proto = newTarget === patched ? NativeSharedWorker : newTarget
       const native = () => Reflect.construct(NativeSharedWorker, args, proto)
+      if (pageWorkers.passes()) return native()
       const url = hookableUrl(args)
       if (url === null) {
         const worker = native()
