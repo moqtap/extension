@@ -5,7 +5,7 @@
     "": {
       "name": "@moqtap/extension",
       "dependencies": {
-        "@moqtap/codec": "^0.17.0",
+        "@moqtap/codec": "^0.17.2",
         "@moqtap/inspect": "^0.4.0",
         "@moqtap/media": "^0.6.0",
         "@moqtap/trace": "^0.6.1",
@@ -113,7 +113,7 @@
 
     "@jridgewell/trace-mapping": ["@jridgewell/trace-mapping@0.3.31", "", { "dependencies": { "@jridgewell/resolve-uri": "^3.1.0", "@jridgewell/sourcemap-codec": "^1.4.14" } }, "sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw=="],
 
-    "@moqtap/codec": ["@moqtap/codec@0.17.0", "", {}, "sha512-y46Ur9UTUUl6fCkXRJuuhgkYFKZ9lEPc9Ou7TMm5nl+4uNpw/oekvrhvyFKH1h9fov4V3Uw9Faod0twiiBLBYw=="],
+    "@moqtap/codec": ["@moqtap/codec@0.17.2", "", {}, "sha512-+VTHGfAqok81kqSgubS3aoCwtarAO3suxL/jX9EjJPmR9N8CFi+0FZGN5QCW+0WbSrzig6M9FXtwHg3Pb+mbsA=="],
 
     "@moqtap/inspect": ["@moqtap/inspect@0.4.0", "", { "peerDependencies": { "@moqtap/codec": ">=0.15.0" } }, "sha512-wsNACFSepmXYOEO6sc0ZO58RrgUjW3qJYQoTBemsHO3tT9aj+j1v2VxfO24mfiwt4w7ooTmTzzHOtnbYr84Tkg=="],
 
