@@ -115,6 +115,14 @@ describe.each(['Worker', 'SharedWorker'])('a patched %s', (name) => {
     expect(excluded()).toBe(false)
   })
 
+  it('does not list the site when the browser refuses the page\'s own URL too', () => {
+    NativeWorker.refuse = () => {
+      throw new TypeError('invalid type')
+    }
+    expect(() => make('/w.js', name)).toThrow('invalid type')
+    expect(excluded()).toBe(false)
+  })
+
   it('lists the site when the browser refuses only the wrapped worker', () => {
     NativeWorker.refuse = (url) => {
       if (url.startsWith('blob:')) throw new DOMException('policy', 'SecurityError')
@@ -126,5 +134,64 @@ describe.each(['Worker', 'SharedWorker'])('a patched %s', (name) => {
   it('leaves the workers of a listed site alone', () => {
     say({ source: 'moqtap-exclusions', excluded: true })
     expect(make('/w.js', name).url).toBe('/w.js')
+  })
+})
+
+describe('a worker that fails', () => {
+  it('does not list the site when it fails without the hook too', async () => {
+    await inspected()
+    make('/missing.js').emit('error', { message: 'NetworkError' })
+    FakeWorker.made.at(-1)!.emit('error')
+    expect(excluded()).toBe(false)
+    expect(make('/good.js').url).toMatch(/^blob:/)
+  })
+
+  it('is not held against the hook when its script ran and then threw', async () => {
+    await inspected()
+    const first = make('/throws.js')
+    first.emit('message', { data: 'pre' })
+    first.emit('error', { message: 'boom' })
+    const second = FakeWorker.made.at(-1)!
+    second.emit('message', { data: 'pre' })
+    second.emit('error', { message: 'boom' })
+    expect(excluded()).toBe(false)
+  })
+
+  it('does not list the site when it throws before its first message', async () => {
+    await inspected()
+    make('/throws.js').emit('error', { message: 'boom' })
+    const second = FakeWorker.made.at(-1)!
+    second.emit('error', { message: 'boom' })
+    second.emit('message', { data: 'late' })
+    expect(excluded()).toBe(false)
+  })
+
+  it('lists the site once it runs without the hook', async () => {
+    await inspected()
+    make('/w.js').emit('error', { message: 'blocked' })
+    expect(excluded()).toBe(false)
+    FakeWorker.made.at(-1)!.emit('message', { data: 'hi' })
+    expect(excluded()).toBe(true)
+  })
+
+  const violation = { blockedURI: 'blob', effectiveDirective: 'worker-src', disposition: 'enforce' }
+
+  it('lists the site when the policy blocks blob: workers', async () => {
+    await inspected()
+    fire('securitypolicyviolation', { ...violation, disposition: 'report' })
+    expect(excluded()).toBe(false)
+    fire('securitypolicyviolation', violation)
+    expect(excluded()).toBe(true)
+    expect(make('/w.js').url).toBe('/w.js')
+  })
+
+  it('lists the site for a SharedWorker only when a policy is why', async () => {
+    await inspected()
+    make('/missing.js', 'SharedWorker').emit('error')
+    expect(excluded()).toBe(false)
+    const refused = make('/w.js', 'SharedWorker') as NativeSharedWorker
+    refused.port.emit('message', { data: { source: 'moqtap-script-refused' } })
+    refused.emit('error')
+    expect(excluded()).toBe(true)
   })
 })

@@ -115,6 +115,12 @@ export class PageRoute {
     }
   }
 
+  /** What {@link report} said of `url` does not hold after all. */
+  withdraw(failure: ImpairFailure, url: string): void {
+    this.early = this.early.filter((f) => f.failure !== failure || f.url !== url)
+    if (this.answer === 'unanswered' || this.answer?.on) this.opened(url)
+  }
+
   /** A new worker; the message to start it with. */
   addWorker(link: WorkerLink): WorkerImpairMsg {
     this.workers.add(link)

@@ -11,8 +11,8 @@
  * WebTransport hook before the worker's own code runs. A Proxy-based
  * recovery system handles CSP failures transparently: if the blob worker
  * fails (sync or async), the Proxy terminates it and creates the original
- * uninstrumented worker, replaying any buffered operations. The origin is
- * then added to the extension's exclusion list, so later loads skip
+ * uninstrumented worker, replaying any buffered operations. When that one runs,
+ * the origin is added to the extension's exclusion list, so later loads skip
  * wrapping once the bridge's verdict arrives.
  */
 
@@ -224,7 +224,8 @@ export function createWorkerProxy(
   originalOptions: WorkerOptions | undefined,
   onSettled: () => void,
   onGone: () => void,
-  onUninstrumented: () => void,
+  /** `ran`: the page's script ran with the hook, so the error is its own. */
+  onReplaced: (replacement: Worker, error: string, ran: boolean) => void,
 ): Worker {
   let worker = instrumentedWorker
   let settled = false
@@ -264,13 +265,14 @@ export function createWorkerProxy(
 
   function recover(errMsg: string) {
     const replay = ops.splice(0)
+    const ran = held.length > 0
     settle()
     held.length = 0
     drain.port1.close()
     worker.terminate()
     onGone()
     worker = new OrigWorker(originalUrl, originalOptions)
-    onUninstrumented()
+    onReplaced(worker, errMsg, ran)
     for (const op of replay) {
       if (op.k === 'ael') worker.addEventListener(...op.args)
       else if (op.k === 'rel') worker.removeEventListener(...op.args)
@@ -278,7 +280,6 @@ export function createWorkerProxy(
     }
     flushPosts()
     onSettled()
-    addExclusion(new URL(String(originalUrl), document.baseURI).href, errMsg)
   }
 
   const messageListener = (ev: MessageEvent) => {
@@ -421,9 +422,57 @@ function replaceConstructor<T extends object>(
   })
 }
 
+/**
+ * Reports a worker that started without the hook, until it turns out that its
+ * script cannot load without the hook either.
+ *
+ * @param onRuns called when it does run, so that the hook was at fault; null
+ *   when its script ran with the hook too, and a message settles nothing
+ */
+function watchUnhooked(worker: Worker | SharedWorker, url: string, onRuns: (() => void) | null = () => {}) {
+  pageRoute.report('worker-uninstrumented', url)
+  const messages: EventTarget = 'port' in worker ? worker.port : worker
+  const runs = (ev: Event) => {
+    if (!ev.isTrusted || !onRuns) return
+    stop()
+    onRuns()
+  }
+  const fails = (ev: Event) => {
+    if (!ev.isTrusted) return
+    stop()
+    // A worker that throws goes on running. One that never started gets an
+    // event without a message.
+    if ('message' in ev) return
+    pageRoute.withdraw('worker-uninstrumented', url)
+  }
+  const stop = () => {
+    messages.removeEventListener('message', runs, true)
+    worker.removeEventListener('error', fails, true)
+  }
+  messages.addEventListener('message', runs, true)
+  worker.addEventListener('error', fails, true)
+}
+
+/** A worker of a frame whose workers are left alone, started by the browser. */
+function leaveAlone(worker: Worker | SharedWorker, url: string) {
+  if (exclusion.failedHere) return watchUnhooked(worker, url)
+  pageRoute.report('worker-uninstrumented', url)
+}
+
 function patchWorkerConstructor(hookSource: string) {
   const glob = globalThis as Record<string, unknown>
   const keepUrl = deferRevocation(URL)
+
+  // The policy refuses blob: workers, which every hooked worker is.
+  window.addEventListener(
+    'securitypolicyviolation',
+    (ev) => {
+      if (!ev.isTrusted || ev.disposition !== 'enforce' || ev.blockedURI !== 'blob') return
+      if (ev.effectiveDirective !== 'worker-src' || exclusion.failedHere) return
+      addExclusion('', `${ev.effectiveDirective} blocks blob:`)
+    },
+    true,
+  )
 
   const NativeWorker = glob.Worker as WorkerCtor | undefined
   if (NativeWorker) {
@@ -433,12 +482,12 @@ function patchWorkerConstructor(hookSource: string) {
       // A subclass runs its methods on the worker itself, which the recovery proxy is not.
       if (url === null || newTarget !== patched) {
         const worker = native()
-        pageRoute.report('worker-uninstrumented', url ?? String(args[0]))
+        watchUnhooked(worker, url ?? String(args[0]))
         return worker
       }
       if (exclusion.excluded) {
         const worker = native()
-        pageRoute.report('worker-uninstrumented', url)
+        leaveAlone(worker, url)
         return worker
       }
 
@@ -455,7 +504,7 @@ function patchWorkerConstructor(hookSource: string) {
         const worker = native()
         addExclusion(url, String(err))
         send({ type: 'worker:csp-blocked', workerUrl: url, error: String(err) })
-        pageRoute.report('worker-uninstrumented', url)
+        watchUnhooked(worker, url)
         return worker
       }
       const releaseUrl = keepUrl(url)
@@ -470,7 +519,7 @@ function patchWorkerConstructor(hookSource: string) {
           wrapped.revoke()
         },
         () => pageRoute.removeWorker(link),
-        () => pageRoute.report('worker-uninstrumented', url),
+        (replacement, error, ran) => watchUnhooked(replacement, url, ran ? null : () => addExclusion(url, error)),
       )
     })
   }
@@ -484,12 +533,12 @@ function patchWorkerConstructor(hookSource: string) {
       const url = hookableUrl(args)
       if (url === null) {
         const worker = native()
-        pageRoute.report('worker-uninstrumented', String(args[0]))
+        watchUnhooked(worker, String(args[0]))
         return worker
       }
       if (exclusion.excluded) {
         const worker = native()
-        pageRoute.report('worker-uninstrumented', url)
+        leaveAlone(worker, url)
         return worker
       }
 
@@ -506,21 +555,16 @@ function patchWorkerConstructor(hookSource: string) {
         wrapped.revoke()
         const unhooked = native()
         addExclusion(url, String(err))
-        pageRoute.report('worker-uninstrumented', url)
+        watchUnhooked(unhooked, url)
         return unhooked
       }
       target = worker.port
       listenImpair(worker.port)
       const releaseUrl = keepUrl(url)
-      attachSharedWorkerListener(worker, releaseUrl)
-      worker.addEventListener(
-        'error',
-        () => {
-          releaseUrl()
-          addExclusion(url, 'SharedWorker async CSP failure')
-        },
-        { once: true },
-      )
+      attachSharedWorkerListener(worker, releaseUrl, () => {
+        addExclusion(url, 'script-src blocks the script in a blob: worker')
+      })
+      worker.addEventListener('error', releaseUrl, { once: true })
       return worker
     })
   }
@@ -661,11 +705,14 @@ function listenImpair(target: Worker | MessagePort) {
   }, true)
 }
 
-function attachSharedWorkerListener(worker: SharedWorker, onReady: () => void) {
+function attachSharedWorkerListener(worker: SharedWorker, onReady: () => void, onRefused: () => void) {
   worker.port.addEventListener('message', (event: MessageEvent) => {
     if (event.data?.source === 'moqtap-hook-ready') {
       event.stopImmediatePropagation()
       onReady()
+    } else if (event.data?.source === 'moqtap-script-refused') {
+      event.stopImmediatePropagation()
+      onRefused()
     } else if (event.data?.source === 'moqtap-worker') {
       event.stopImmediatePropagation()
       const payload = event.data.payload as ContentToBackgroundMsg
@@ -770,6 +817,11 @@ var __moqtapRouteFailure = ${routeFailure.toString()};
 var __moqtapPolicyBlock = ${policyBlock.toString()};
 var __moqtapBlocked = null;
 self.addEventListener("securitypolicyviolation", function(e) {
+  // A SharedWorker cannot be replaced, so the page has to be told why it failed.
+  if (__moqtapIsShared && e.disposition === "enforce" && e.effectiveDirective.indexOf("script-src") === 0 && e.blockedURI === String(self.location.href)) {
+    __moqtapPost({ source: "moqtap-script-refused" });
+    return;
+  }
   var b = __moqtapPolicyBlock(e);
   if (b === null) return;
   __moqtapBlocked = b.origin;

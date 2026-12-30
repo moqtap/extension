@@ -37,6 +37,13 @@ function cspBlocks(page: PageExclusion, list: unknown): unknown {
 }
 
 describe('worker exclusion: the extension list is the only record', () => {
+  it('tells a listed site from one whose worker failed in this load', () => {
+    const page = load({ [ORIGIN]: { blockedAt: 1, source: 'manual' } })
+    expect([page.excluded, page.failedHere]).toEqual([true, false])
+    page.record(`${ORIGIN}/worker.js`, 'blocked')
+    expect(page.failedHere).toBe(true)
+  })
+
   it('a listed site leaves its workers alone once the verdict arrives', () => {
     const list = withExclusion({}, ORIGIN, { blockedAt: 1, source: 'auto' })
     expect(load(list).excluded).toBe(true)

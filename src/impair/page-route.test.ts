@@ -48,6 +48,17 @@ describe('PageRoute', () => {
     expect(timers[0]!.cleared).toBe(true)
   })
 
+  it('takes back a report, before and after the answer', () => {
+    const { route, posted } = setup(true)
+    route.report('worker-uninstrumented', URL1)
+    route.withdraw('worker-uninstrumented', URL1)
+    route.apply(ON)
+    expect(posted).toEqual([])
+    route.report('worker-uninstrumented', URL1)
+    route.withdraw('worker-uninstrumented', URL1)
+    expect(posted.at(-1)).toEqual({ type: 'impair:opened', url: URL1 })
+  })
+
   it('decides synchronously once it has the answer', () => {
     const { route } = setup(true)
     route.apply(OFF)

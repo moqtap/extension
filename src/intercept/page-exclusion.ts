@@ -13,6 +13,7 @@ export const LEGACY_PAGE_KEYS = ['__moqtap_excluded_origins', '__moqtap_csp_bloc
 
 export class PageExclusion {
   private listed = false
+  private failed = false
 
   constructor(
     private readonly origin: string,
@@ -30,6 +31,11 @@ export class PageExclusion {
     return this.listed
   }
 
+  /** Workers are left alone because the hook failed in one of this load. */
+  get failedHere(): boolean {
+    return this.failed
+  }
+
   /** A message posted to this window: the bridge's verdict, when it is one. */
   onMessage(data: unknown): void {
     const d = data as { source?: unknown; excluded?: unknown } | null
@@ -42,6 +48,7 @@ export class PageExclusion {
    */
   record(workerUrl: string, error: string): WorkerCspRecoveredMsg | null {
     this.listed = true
+    this.failed = true
     if (!this.origin) return null
     return { type: 'worker:csp-recovered', origin: this.origin, workerUrl, error }
   }
