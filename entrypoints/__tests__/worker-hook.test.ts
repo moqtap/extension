@@ -174,8 +174,10 @@ describe('the worker hook routes through the moqtap CLI while the tab has a prof
   function routedWorker(init: unknown, permissions?: unknown) {
     const scope = fakeDedicated()
     const listeners: ((e: unknown) => void)[] = []
+    const violations: ((e: unknown) => void)[] = []
     scope.addEventListener = (type: string, fn: (e: unknown) => void) => {
       if (type === 'message') listeners.push(fn)
+      if (type === 'securitypolicyviolation') violations.push(fn)
     }
     scope.location = { href: 'https://player.example/worker.js' }
     scope.navigator = { permissions }
@@ -217,7 +219,10 @@ describe('the worker hook routes through the moqtap CLI while the tab has a prof
     const throwNext = (err: unknown) => {
       throwing = err
     }
-    return { scope, built, sent, deliver, failNext, throwNext, WebTransport }
+    const violate = (e: unknown) => {
+      for (const fn of violations) fn(e)
+    }
+    return { scope, built, sent, deliver, failNext, throwNext, violate, WebTransport }
   }
 
   const state = (any: boolean, answer: unknown) => ({ source: 'moqtap-impair-worker', any, answer })
@@ -310,6 +315,29 @@ describe('the worker hook routes through the moqtap CLI while the tab has a prof
     expect(closed.reason).toBe('Refused to connect')
   })
 
+  it('names a CSP block from the violation event, before or after the rejection', async () => {
+    const w = routedWorker(on)
+    const failures = () => w.sent().flatMap((m: AnyScope) => (m.type === 'impair:failed' ? [m.failure] : []))
+    w.failNext()
+    new w.scope.WebTransport('https://relay.example/moq')
+    const event = { disposition: 'enforce', effectiveDirective: 'connect-src', blockedURI: w.built[0]!.url }
+    w.violate({ ...event, disposition: 'report' })
+    await new Promise((r) => setTimeout(r, 0))
+    expect(failures()).toEqual(['cli-session'])
+    w.violate(event)
+    expect(w.sent()).toContainEqual({ type: 'impair:failed', failure: 'blocked-by-page', url: 'https://relay.example/moq' })
+    new w.scope.WebTransport('https://relay.example/moq')
+    await new Promise((r) => setTimeout(r, 0))
+    expect(failures()).toEqual(['cli-session', 'blocked-by-page', 'blocked-by-page'])
+  })
+
+  it('says when a session went through the CLI', async () => {
+    const w = routedWorker(on)
+    new w.scope.WebTransport('https://relay.example/moq')
+    await new Promise((r) => setTimeout(r, 0))
+    expect(w.sent()).toContainEqual({ type: 'impair:opened', url: 'https://relay.example/moq' })
+  })
+
   it('keeps the constructor statics', () => {
     const w = routedWorker(off)
     expect(w.scope.WebTransport.supportsReliableOnly).toBe(true)
@@ -328,6 +356,6 @@ describe('the worker hook routes through the moqtap CLI while the tab has a prof
     w.failNext()
     new w.scope.WebTransport('https://relay.example/moq')
     await new Promise((r) => setTimeout(r, 0))
-    expect(w.sent()).toContainEqual({ type: 'impair:failed', failure: 'local-network', url: 'https://relay.example/moq' })
+    expect(w.sent()).toContainEqual({ type: 'impair:failed', failure: 'local-network', url: 'https://relay.example/moq', startedAt: expect.any(Number) })
   })
 })

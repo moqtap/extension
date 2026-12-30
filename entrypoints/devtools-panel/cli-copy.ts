@@ -25,8 +25,9 @@ function cliProblem(view: CliView | null): string | null {
     case 'not-allowed':
       return notAllowedText(view.extensionId)
     case 'confirm':
+      return 'Allow the moqtap CLI to impair this tab.'
     case 'declined':
-      return 'Allow the moqtap CLI under Impairment.'
+      return 'Allow the moqtap CLI in Settings.'
     case 'unsupported':
       return 'This browser cannot verify the moqtap CLI. Update it to use impairment.'
     default:
@@ -47,12 +48,15 @@ function refusalText(refusal: Refusal | null, name: string | null): string {
 }
 
 /** Errors a pick ran into: the pick was not taken and the notice can be dismissed. */
-const PICK_ERRORS: ReadonlySet<TabError> = new Set(['refused', 'not-allowed', 'protocol'])
+const PICK_ERRORS: ReadonlySet<TabError> = new Set(['refused', 'not-allowed', 'protocol', 'limit'])
 
 /** What a pick ran into, worded. */
 function pickText(error: TabError, refusal: Refusal | null, name: string | null): string {
   const what = name === null ? 'this profile' : `"${name}"`
   if (error === 'not-allowed') return notAllowedText('')
+  if (error === 'limit') {
+    return `Couldn't apply ${what}: the moqtap CLI has reached its tab limit. Close a tab you've impaired, then pick it again.`
+  }
   if (error === 'protocol') return `The moqtap CLI can't run ${what}. Update the moqtap CLI, then pick it again.`
   return refusalText(refusal, name)
 }
@@ -88,7 +92,12 @@ export function impairmentProblem(tab: TabImpairment | null, view: CliView | nul
     case 'blocked-by-page':
       return "This page's Content Security Policy blocks connections to the moqtap CLI. Add https://127.0.0.1:* to its connect-src, then reload."
     case 'cli-session':
-      return `A connection couldn't open through the moqtap CLI. Check the terminal running ${START_COMMAND}, then reload.`
+      return (
+        cliProblem(view) ??
+        (tab.error === 'unreachable'
+          ? NOT_RUNNING
+          : `A connection couldn't open through the moqtap CLI. Check the terminal running ${START_COMMAND}, then reload.`)
+      )
     case 'no-answer':
       return "The page didn't hear this tab's profile in time, so its connections weren't opened. Reload the page."
   }
@@ -99,8 +108,6 @@ export function impairmentProblem(tab: TabImpairment | null, view: CliView | nul
   const cli = cliProblem(view)
   if (cli !== null) return cli
   switch (tab.error) {
-    case 'limit':
-      return 'The moqtap CLI has as many tabs impaired as it allows. Set other tabs to Off or close them.'
     case 'refused':
       return refusalText(tab.refusal, null)
     case 'unreachable':

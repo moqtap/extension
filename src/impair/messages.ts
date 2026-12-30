@@ -40,11 +40,10 @@ export interface RouteState {
 }
 
 /** Page → background. */
-export type ImpairPageMsg = {
-  readonly type: 'impair:failed'
-  readonly failure: ImpairFailure
-  readonly url: string
-}
+export type ImpairPageMsg =
+  | { readonly type: 'impair:failed'; readonly failure: ImpairFailure; readonly url: string; readonly startedAt?: number }
+  /** A session to `url` was established through the CLI. */
+  | { readonly type: 'impair:opened'; readonly url: string }
 
 /** Main world → worker hook. */
 export interface WorkerImpairMsg extends RouteState {
@@ -78,10 +77,12 @@ export function isTabAnswerMsg(v: unknown): v is TabAnswerMsg {
 export function isImpairPageMsg(v: unknown): v is ImpairPageMsg {
   if (typeof v !== 'object' || v === null) return false
   const m = v as Record<string, unknown>
+  if (typeof m.url !== 'string') return false
+  if (m.type === 'impair:opened') return true
+  if (m.startedAt !== undefined && typeof m.startedAt !== 'number') return false
   return (
     m.type === 'impair:failed' &&
     typeof m.failure === 'string' &&
-    (IMPAIR_FAILURES as readonly string[]).includes(m.failure) &&
-    typeof m.url === 'string'
+    (IMPAIR_FAILURES as readonly string[]).includes(m.failure)
   )
 }

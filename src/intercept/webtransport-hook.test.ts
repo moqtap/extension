@@ -612,7 +612,7 @@ describe('WebTransport hook — routing through the moqtap CLI', () => {
   const SESSION = 'AQEBAQEBAQEBAQEBAQEBAQ'
 
   function router(route: WebTransportRouter['route'], extra: Partial<WebTransportRouter> = {}): WebTransportRouter {
-    return { route, wait: vi.fn(), failed: vi.fn(), threw: vi.fn(), ...extra }
+    return { route, wait: vi.fn(), failed: vi.fn(), opened: vi.fn(), threw: vi.fn(), ...extra }
   }
 
   function install(r: WebTransportRouter) {
@@ -688,7 +688,17 @@ describe('WebTransport hook — routing through the moqtap CLI', () => {
     )
     new (g.WebTransport as unknown as new (u: string) => unknown)('https://relay.example/moq')
     await new Promise((r) => setTimeout(r, 0))
-    expect(failed).toHaveBeenCalledWith('https://relay.example/moq')
+    expect(failed).toHaveBeenCalledWith('https://relay.example/moq', CLI_URL, expect.any(Number))
+  })
+
+  it('reports a routed session that is established, and not a direct one', async () => {
+    const opened = vi.fn()
+    const routed = install(router(() => ({ url: CLI_URL, options: {}, session: SESSION }), { opened }))
+    new routed.WT(new URL('https://relay.example/moq'))
+    const direct = install(router(() => null, { opened }))
+    new direct.WT('https://relay.example/direct')
+    await new Promise((r) => setTimeout(r, 0))
+    expect(opened.mock.calls).toEqual([['https://relay.example/moq']])
   })
 
   it('reports a routed constructor that throws, shows the session closed and rethrows', () => {

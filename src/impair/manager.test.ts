@@ -3,6 +3,7 @@ import type { KeyValueArea } from '@/src/account/stores'
 import type { SessionFailure, TabImpairment } from '@/src/cli/messages'
 import type { CliTab, Profile, Refusal } from '@/src/cli/protocol'
 import type { CliTarget, CreateError, SwitchResult } from '@/src/cli/service'
+import { impairmentProblem } from '@/entrypoints/devtools-panel/cli-copy'
 import { ImpairManager, LEASE_MS, PROFILES_KEY, type ImpairCli } from './manager'
 import type { TabAnswerMsg } from './messages'
 
@@ -11,6 +12,8 @@ const TARGET: CliTarget = { identity: 'cli-identity', port: 47310, certHash: CER
 const G3: Profile = { preset: '3g' }
 const G4: Profile = { preset: '4g' }
 const OFF: Profile = { preset: 'none' }
+const OFFLINE: Profile = { preset: 'offline' }
+const RELAY = 'https://relay.example/moq'
 
 class FakeCli implements ImpairCli {
   current: CliTarget | null = TARGET
@@ -278,6 +281,9 @@ describe('ImpairManager', () => {
     manager.frameConnected(3, 0)
     await manager.setProfile(3, G3, '3G')
     expect(manager.view(3).error).toBe('limit')
+    expect(impairmentProblem(manager.view(3), { state: 'connected', identity: 'i', fingerprint: 'f', port: 47310, cliVersion: '1' })).toBe(
+      `Couldn't apply "3G": the moqtap CLI has reached its tab limit. Close a tab you've impaired, then pick it again.`,
+    )
     // A pick the CLI will not open impairs nothing.
     expect(last(3, 0)).toEqual({ on: false, route: null })
   })
@@ -313,13 +319,105 @@ describe('ImpairManager', () => {
 
   it('records a failure the page reports while the tab has a profile, and clears it on reload', async () => {
     const { manager } = setup()
-    manager.failed(3, 'local-network')
+    manager.failed(3, 'local-network', RELAY, Date.now())
     expect(manager.view(3).failure).toBeNull()
     await manager.setProfile(3, G3, '3G')
-    manager.failed(3, 'local-network')
+    manager.failed(3, 'local-network', RELAY, Date.now())
     expect(manager.view(3).failure).toBe('local-network')
     manager.frameConnected(3, 0)
     expect(manager.view(3).failure).toBeNull()
+  })
+
+  it('takes a session that fails under Offline as what was picked, but not a missing permission', async () => {
+    const { manager } = setup()
+    await manager.setProfile(3, OFFLINE, 'Offline')
+    manager.failed(3, 'cli-session', RELAY, Date.now())
+    expect(manager.view(3).failure).toBeNull()
+    manager.failed(3, 'local-network', RELAY, Date.now())
+    expect(manager.view(3).failure).toBe('local-network')
+    await manager.setProfile(3, G3, '3G')
+    manager.failed(3, 'cli-session', RELAY, Date.now() + 1)
+    expect(manager.view(3).failure).toBe('cli-session')
+  })
+
+  it('ignores a connection attempted under Offline that fails after another pick', async () => {
+    const { manager } = setup()
+    await manager.setProfile(3, OFFLINE, 'Offline')
+    const startedAt = Date.now()
+    await manager.setProfile(3, G3, '3G')
+    manager.failed(3, 'cli-session', RELAY, startedAt)
+    expect(manager.view(3).failure).toBeNull()
+    manager.failed(3, 'cli-session', RELAY, Date.now() + 1)
+    expect(manager.view(3).failure).toBe('cli-session')
+  })
+
+  it('keeps one URL failing while another opens, and shows a policy block first', async () => {
+    const { manager } = setup()
+    const other = 'https://other.example/moq'
+    await manager.setProfile(3, G3, '3G')
+    manager.failed(3, 'blocked-by-page', RELAY, Date.now() + 1)
+    manager.failed(3, 'cli-session', other, Date.now() + 1)
+    expect(manager.view(3).failure).toBe('blocked-by-page')
+    manager.frameConnected(3, 0)
+    manager.failed(3, 'cli-session', RELAY, Date.now() + 1)
+    manager.failed(3, 'local-network', other, Date.now() + 1)
+    manager.opened(3, other)
+    expect(manager.view(3).failure).toBe('cli-session')
+  })
+
+  it('forgets a failed session once the CLI is back', async () => {
+    const { cli, manager, tick } = setup()
+    const seen: TabImpairment[] = []
+    manager.onTab((t) => seen.push(t))
+    await manager.setProfile(3, G3, '3G')
+    cli.change(null)
+    await settle()
+    manager.failed(3, 'cli-session', RELAY, Date.now() + 1)
+    await tick()
+    expect(manager.view(3)).toMatchObject({ failure: 'cli-session', error: 'unreachable' })
+    cli.tabsById.clear()
+    cli.change(TARGET)
+    await settle()
+    expect(manager.view(3)).toMatchObject({ failure: null, error: null, profile: G3 })
+    expect(seen.at(-1)).toMatchObject({ failure: null, error: null })
+  })
+
+  it('ignores an attempt on the previous tab port that fails after the new one opened', async () => {
+    const { cli, manager } = setup()
+    await manager.setProfile(3, G3, '3G')
+    cli.change(null)
+    await settle()
+    const startedAt = Date.now()
+    cli.tabsById.clear()
+    cli.change(TARGET)
+    await settle()
+    manager.failed(3, 'cli-session', RELAY, startedAt)
+    expect(manager.view(3).failure).toBeNull()
+    manager.failed(3, 'cli-session', RELAY, Date.now() + 1)
+    expect(manager.view(3).failure).toBe('cli-session')
+  })
+
+  it("keeps a policy block when the CLI comes back, since the page's policy did not change", async () => {
+    const { cli, manager } = setup()
+    await manager.setProfile(3, G3, '3G')
+    manager.failed(3, 'blocked-by-page', RELAY, Date.now())
+    manager.opened(3, RELAY)
+    cli.tabsById.clear()
+    cli.change({ ...TARGET, certHash: 'D'.repeat(43) })
+    await settle()
+    expect(manager.view(3).failure).toBe('blocked-by-page')
+  })
+
+  it('forgets a failure once a session to the same URL opens', async () => {
+    const { manager } = setup()
+    await manager.setProfile(3, G3, '3G')
+    for (const failure of ['cli-session', 'local-network', 'no-answer', 'no-cli'] as const) {
+      manager.failed(3, failure, RELAY, Date.now() + 1)
+      manager.opened(3, 'https://other.example/moq')
+      expect(manager.view(3).failure).toBe(failure)
+      manager.opened(3, RELAY)
+      expect(manager.view(3).failure).toBeNull()
+    }
   })
 
   it('picks up after a restart: answers frames only once restored, and keeps the tab port', async () => {

@@ -8,6 +8,7 @@
  */
 
 import type { ImpairFailure } from '@/src/cli/messages'
+import { policyBlock } from './local-network'
 import type { ImpairPageMsg, RouteState, TabAnswer, WorkerImpairMsg } from './messages'
 import { checkUrl, decide, routeThroughCli, type Refused, type Route } from './route'
 
@@ -32,6 +33,8 @@ export class PageRoute {
   private early: { failure: ImpairFailure; url: string }[] = []
   private readonly workers = new Set<WorkerLink>()
   private timer: unknown = null
+  /** The CLI origin the page's policy blocks; a document's policy never loosens. */
+  private blocked: string | null = null
 
   /** @param any whether some tab had a profile as this document started */
   constructor(
@@ -81,16 +84,34 @@ export class PageRoute {
     if ((err as { name?: unknown } | null)?.name === 'SecurityError') this.report('blocked-by-page', url)
   }
 
+  /** A session routed to `cliUrl` did not establish, for `failure` unless the page's policy blocks the CLI. */
+  failed(failure: ImpairFailure, url: string, cliUrl: string, startedAt: number): void {
+    this.report(cliUrl.startsWith(`${this.blocked}/`) ? 'blocked-by-page' : failure, url, startedAt)
+  }
+
+  /** A session went through the CLI, so an earlier failure to open `url` is over. */
+  opened(url: string): void {
+    this.post({ type: 'impair:opened', url })
+  }
+
+  /** A `securitypolicyviolation` event in this document. */
+  violated(e: SecurityPolicyViolationEvent): void {
+    const b = policyBlock(e)
+    if (b === null) return
+    this.blocked = b.origin
+    this.report('blocked-by-page', b.url)
+  }
+
   /**
    * Tells the panel why a session in this frame is not impaired. Dropped once
    * the tab is known to have no profile.
    */
-  report(failure: ImpairFailure, url: string): void {
+  report(failure: ImpairFailure, url: string, startedAt?: number): void {
     const a = this.answer
     if (a === null) {
       if (this.early.length < MAX_EARLY) this.early.push({ failure, url })
     } else if (a === 'unanswered' || a.on) {
-      this.post({ type: 'impair:failed', failure, url })
+      this.post({ type: 'impair:failed', failure, url, ...(startedAt !== undefined ? { startedAt } : {}) })
     }
   }
 

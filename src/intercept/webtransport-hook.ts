@@ -146,8 +146,10 @@ export interface WebTransportRouter {
   wait(fn: () => void): void
   /** The constructor threw `err` for a CLI route. */
   threw(url: string, err: unknown): void
-  /** A routed session failed to establish. */
-  failed(url: string): void
+  /** The session routed to `cliUrl` at `startedAt` failed to establish. */
+  failed(url: string, cliUrl: string, startedAt: number): void
+  /** A routed session was established. */
+  opened(url: string): void
 }
 
 // The teardown closure per global, so `uninstallWebTransportHook` can run it
@@ -265,7 +267,11 @@ export function installWebTransportHook(
     if (route !== null) {
       const ready = instance.ready as Promise<unknown> | undefined
       if (ready && typeof ready.then === 'function') {
-        ready.then(undefined, () => router?.failed(String(url)))
+        const startedAt = Date.now()
+        ready.then(
+          () => router?.opened(String(url)),
+          () => router?.failed(String(url), route.url, startedAt),
+        )
       }
     }
 

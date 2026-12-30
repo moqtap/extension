@@ -21,7 +21,7 @@ import { PageExclusion } from '@/src/intercept/page-exclusion'
 import { classifyConnection } from '@/src/intercept/collector-presence'
 import { installWebTransportHook } from '@/src/intercept/webtransport-hook'
 import { deferWebTransport } from '@/src/intercept/deferred-webtransport'
-import { routeFailure } from '@/src/impair/local-network'
+import { policyBlock, routeFailure } from '@/src/impair/local-network'
 import { isImpairPageMsg, isTabAnswer, type WorkerImpairMsg } from '@/src/impair/messages'
 import { ANY_KEY } from '@/src/impair/flag'
 import { PageRoute, type WorkerLink } from '@/src/impair/page-route'
@@ -85,6 +85,8 @@ export default defineContentScript({
       activated = true
       flushBuffers()
     })
+
+    window.addEventListener('securitypolicyviolation', (event) => pageRoute.violated(event), true)
 
     // Install hooks immediately — before any page JS can run
     bootstrap()
@@ -163,11 +165,10 @@ function bootstrap() {
       route: (url, options) => pageRoute.route(url, document.baseURI, options),
       wait: (fn) => pageRoute.wait(fn),
       threw: (url, err) => pageRoute.threw(url, err),
-      failed: (url) => {
-        void routeFailure(navigator.permissions).then((failure) =>
-          forward({ type: 'impair:failed', failure, url }),
-        )
+      failed: (url, cliUrl, startedAt) => {
+        void routeFailure(navigator.permissions).then((failure) => pageRoute.failed(failure, url, cliUrl, startedAt))
       },
+      opened: (url) => pageRoute.opened(url),
     },
   )
 
@@ -588,7 +589,8 @@ function listenImpair(target: Worker | MessagePort) {
     const data = (event as MessageEvent).data
     if (data?.source !== 'moqtap-worker' || !isImpairPageMsg(data.payload)) return
     event.stopImmediatePropagation()
-    pageRoute.report(data.payload.failure, data.payload.url)
+    if (data.payload.type === 'impair:opened') pageRoute.opened(data.payload.url)
+    else pageRoute.report(data.payload.failure, data.payload.url, data.payload.startedAt)
   })
 }
 
@@ -705,6 +707,14 @@ var __moqtapCheckUrl = ${checkUrl.toString()};
 var __moqtapSnapshot = ${snapshotOptions.toString()};
 var __moqtapDefer = ${deferWebTransport.toString()};
 var __moqtapRouteFailure = ${routeFailure.toString()};
+var __moqtapPolicyBlock = ${policyBlock.toString()};
+var __moqtapBlocked = null;
+self.addEventListener("securitypolicyviolation", function(e) {
+  var b = __moqtapPolicyBlock(e);
+  if (b === null) return;
+  __moqtapBlocked = b.origin;
+  __moqtapSend({ type: "impair:failed", failure: "blocked-by-page", url: b.url });
+});
 function __moqtapBase() { return String(self.location && self.location.href); }
 var __moqtapInstanceId = Math.random().toString(36).slice(2, 10);
 var __moqtapSessionCounter = 0;
@@ -885,9 +895,13 @@ if (OrigWT) {
       throw err;
     }
     if (routed !== null && inst.ready && typeof inst.ready.then === "function") {
-      inst.ready.then(null, function() {
+      var startedAt = Date.now();
+      inst.ready.then(function() {
+        __moqtapSend({ type: "impair:opened", url: routed });
+      }, function() {
         __moqtapRouteFailure(self.navigator && self.navigator.permissions).then(function(f) {
-          __moqtapSend({ type: "impair:failed", failure: f, url: routed });
+          if (target.indexOf(__moqtapBlocked + "/") === 0) f = "blocked-by-page";
+          __moqtapSend({ type: "impair:failed", failure: f, url: routed, startedAt: startedAt });
         });
       });
     }

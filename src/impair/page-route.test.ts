@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { ImpairPageMsg, TabAnswer, WorkerImpairMsg } from './messages'
 import { ANSWER_WAIT_MS, PageRoute, type Timers } from './page-route'
+import type { Routed } from './route'
 
 const ROUTE = { port: 50123, token: 'BwcHBwcHBwcHBwcHBwcHBw', certHash: 'C'.repeat(43) }
 const ON: TabAnswer = { on: true, route: ROUTE }
@@ -100,6 +101,26 @@ describe('PageRoute', () => {
     route.threw(URL1, new DOMException('csp', 'SecurityError'))
     route.threw(URL1, new TypeError('other'))
     expect(posted).toEqual([{ type: 'impair:failed', failure: 'blocked-by-page', url: URL1 }])
+  })
+
+  it("names a CSP block from the document's violation event, whichever comes first", () => {
+    const { route, posted } = setup(true)
+    route.apply(ON)
+    const cliUrl = (route.route(URL1, BASE, undefined) as Routed).url
+    const event = (over = {}) =>
+      ({ disposition: 'enforce', effectiveDirective: 'connect-src', blockedURI: cliUrl, ...over }) as SecurityPolicyViolationEvent
+    route.violated(event({ disposition: 'report' }))
+    route.failed('cli-session', URL1, cliUrl, 1)
+    route.violated(event())
+    route.failed('cli-session', URL1, cliUrl, 1)
+    route.failed('cli-session', URL1, 'https://127.0.0.1:50124/moqtap/u/x', 1)
+    expect(posted.map((m) => m.type === 'impair:failed' && m.failure)).toEqual([
+      'cli-session',
+      'blocked-by-page',
+      'blocked-by-page',
+      'cli-session',
+    ])
+    expect(posted.every((m) => m.url === URL1)).toBe(true)
   })
 
   it('starts workers with the state it has and tells them each change', () => {

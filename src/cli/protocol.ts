@@ -48,6 +48,7 @@ export function isProfile(v: unknown): v is Profile {
 }
 
 export const isOff = (p: Profile): boolean => 'preset' in p && p.preset === 'none'
+export const isOffline = (p: Profile): boolean => 'preset' in p && p.preset === 'offline'
 
 export const sameProfile = (a: Profile, b: Profile): boolean =>
   'preset' in a ? 'preset' in b && a.preset === b.preset : 'scenario' in b && a.scenario === b.scenario

@@ -141,7 +141,7 @@ export function routeThroughCli(
     return null
   }
   const REFUSED_CREDENTIALS =
-    'moqtap impairment: a URL with credentials cannot go through the moqtap CLI. Set Impairment to Off in the moqtap panel to connect.'
+    'moqtap impairment: a URL with credentials cannot go through the moqtap CLI. Pick Off in the WebTransport panel in DevTools to connect.'
   const REFUSED_HASHES =
     'moqtap impairment: serverCertificateHashes must be 1-16 sha-256 hashes of 32 bytes to go through the moqtap CLI.'
 
@@ -216,7 +216,7 @@ export function decide(
   if (r === null) {
     return {
       refused:
-        'moqtap impairment: the moqtap CLI is not reachable, so this connection was not opened. The moqtap panel says what to do.',
+        'moqtap impairment: the moqtap CLI is not reachable, so this connection was not opened. The WebTransport panel in DevTools says what to do.',
       failure: 'no-cli',
     }
   }

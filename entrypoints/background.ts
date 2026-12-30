@@ -1725,7 +1725,8 @@ export default defineBackground(() => {
 
       port.onMessage.addListener((message: ContentToBackgroundMsg) => {
         if (isImpairPageMsg(message)) {
-          impair.failed(tabId, message.failure)
+          if (message.type === 'impair:opened') impair.opened(tabId, message.url)
+          else impair.failed(tabId, message.failure, message.url, message.startedAt ?? Date.now())
           return
         }
         handleContentMessage(message, tabId, frameId, sender)

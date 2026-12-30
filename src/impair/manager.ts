@@ -11,7 +11,7 @@
 
 import type { KeyValueArea } from '@/src/account/stores'
 import type { ImpairFailure, SessionFailure, SessionImpairment, TabError, TabImpairment } from '@/src/cli/messages'
-import { isId16, isOff, isProfile, OFF, sameProfile, type CliTab, type Profile, type Refusal } from '@/src/cli/protocol'
+import { isId16, isOff, isOffline, isProfile, OFF, sameProfile, type CliTab, type Profile, type Refusal } from '@/src/cli/protocol'
 import type { CliTarget, CreateResult, SwitchResult } from '@/src/cli/service'
 import type { TabAnswer, TabAnswerMsg } from './messages'
 
@@ -72,10 +72,22 @@ interface TabProfile {
 }
 
 interface TabState {
-  failure: ImpairFailure | null
+  /** Why connections failed, by URL, oldest first. */
+  failures: Map<string, ImpairFailure>
+  /** A `cli-session` attempt from this time or before ran Offline or on an earlier tab port. */
+  staleUntil: number
   error: TabError | null
   refusal: Refusal | null
   refusedName: string | null
+}
+
+/** URLs whose failure is kept per tab. */
+const MAX_FAILURES = 32
+
+/** The failure the panel shows: a page policy block, which only its page can lift, or the newest. */
+function shown(failures: ReadonlyMap<string, ImpairFailure>): ImpairFailure | null {
+  const all = [...failures.values()]
+  return all.includes('blocked-by-page') ? 'blocked-by-page' : (all.at(-1) ?? null)
 }
 
 const sameRefusal = (a: Refusal | null, b: Refusal | null) =>
@@ -125,7 +137,7 @@ export class ImpairManager {
       sessions: [...(p?.own ?? [])].map(([session, o]) => ({ session, ...o })),
       unknown: [...(p?.unknown ?? [])],
       sessionErrors: [...(p?.failed ?? [])].map(([session, f]) => ({ session, ...f })),
-      failure: s?.failure ?? null,
+      failure: s === undefined ? null : shown(s.failures),
       error: s?.error ?? (this.flagFailed && p !== undefined && !isOff(p.profile) ? 'flag' : null),
       refusal: s?.refusal ?? null,
       refusedName: s?.refusedName ?? null,
@@ -154,8 +166,8 @@ export class ImpairManager {
       this.frames.set(tabId, frames)
     }
     frames.add(frameId)
-    if (frameId === 0 && this.states.get(tabId)?.failure) {
-      this.state(tabId).failure = null
+    if (frameId === 0 && this.states.get(tabId)?.failures.size) {
+      this.state(tabId).failures.clear()
       this.emit(tabId)
     }
     void this.ready.then(() => this.push(tabId, frameId))
@@ -168,11 +180,35 @@ export class ImpairManager {
     if (frames.size === 0) this.frames.delete(tabId)
   }
 
-  failed(tabId: number, failure: ImpairFailure): void {
+  /** @param startedAt when the connection was attempted, for `cli-session` */
+  failed(tabId: number, failure: ImpairFailure, url: string, startedAt: number): void {
     const p = this.profiles.get(tabId)
     if (p === undefined || isOff(p.profile)) return
-    this.state(tabId).failure = failure
+    const s = this.state(tabId)
+    // Offline fails every connection attempted under it: that is what was picked.
+    if (failure === 'cli-session' && (isOffline(p.profile) || startedAt <= s.staleUntil)) return
+    if (s.failures.get(url) === 'blocked-by-page') return
+    s.failures.delete(url)
+    s.failures.set(url, failure)
+    if (s.failures.size > MAX_FAILURES) s.failures.delete(s.failures.keys().next().value!)
     this.emit(tabId)
+  }
+
+  /** A session to `url` went through the CLI: an earlier failure to open it is over. */
+  opened(tabId: number, url: string): void {
+    const failures = this.states.get(tabId)?.failures
+    if (failures === undefined || failures.get(url) === 'blocked-by-page') return
+    if (failures.delete(url)) this.emit(tabId)
+  }
+
+  /** Forgets the failures that were about the CLI's previous tab port. */
+  private portOpened(tabId: number): void {
+    const s = this.state(tabId)
+    s.staleUntil = Date.now()
+    const { failures } = s
+    const before = failures.size
+    for (const [url, f] of failures) if (f === 'cli-session' || f === 'no-cli') failures.delete(url)
+    if (failures.size !== before) this.emit(tabId)
   }
 
   /** The user dismissed the tab's refusal: the notice and the button's warning go. */
@@ -193,7 +229,7 @@ export class ImpairManager {
   private async switchTo(tabId: number, profile: Profile, name: string): Promise<void> {
     // A new pick, Off included, replaces whatever the last one ran into.
     const s = this.state(tabId)
-    s.failure = null
+    s.failures.clear()
     s.error = null
     s.refusal = null
     s.refusedName = null
@@ -208,10 +244,13 @@ export class ImpairManager {
       this.ensureLease()
     } else {
       const before = { profile: p.profile, name: p.name }
+      const leaving = isOffline(before.profile) && !isOffline(profile)
+      if (leaving) s.staleUntil = Date.now()
       p.profile = profile
       p.name = name
       if (p.held !== null) {
         const r = await this.deps.cli.setTabProfile(p.held.id, profile)
+        if (leaving) s.staleUntil = Date.now()
         if (r === 'gone') drop(p)
         else if (typeof r === 'object' || r === 'not-allowed' || r === 'protocol') {
           // The CLI keeps the tab's previous profile.
@@ -279,6 +318,7 @@ export class ImpairManager {
       }
       p.held = { id: r.id, port: r.port, token: r.token, certHash: t.certHash, cli: t.identity }
       this.setError(tabId, null)
+      this.portOpened(tabId)
     } finally {
       p.pending = false
     }
@@ -478,7 +518,7 @@ export class ImpairManager {
   private state(tabId: number): TabState {
     let s = this.states.get(tabId)
     if (s === undefined) {
-      s = { failure: null, error: null, refusal: null, refusedName: null }
+      s = { failures: new Map(), staleUntil: 0, error: null, refusal: null, refusedName: null }
       this.states.set(tabId, s)
     }
     return s
