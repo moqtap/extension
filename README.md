@@ -22,7 +22,7 @@ DevTools extension for inspecting WebTransport connections and MoQT protocol tra
 - Filter bar for messages (by name, under any draft's name for it), streams and tracks (by track name) and problems; a Tracks view menu for active tracks, direction and grouping by namespace
 - Follows the DevTools look, light or dark, in Chrome and Firefox
 - Record and clear controls; Clear stream data in a live connection's context menu
-- Stack traces for control messages and stream creation
+- Stack traces for the control messages a page sends, with source links in Chrome
 - Export/import `.moqtrace` trace files, with stream headers and messages that do not decode (an export, even without payloads, keeps authorization tokens and URL queries); a long import shows its progress and can be cancelled
 - Optional moqtap account: upload a session to your library and share it by link or with a team
 - Impairs the inspected tab through `moqtap intercept --bridge` with the network profiles the CLI offers, each WebTransport session on its own link and, if you pick one, its own profile

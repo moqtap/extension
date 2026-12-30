@@ -8,6 +8,9 @@ const props = defineProps<{
 
 const groups = computed(() => parseStack(props.stack))
 
+// Firefox has no openResource, so its frames are plain text.
+const canOpen = typeof browser.devtools.panels.openResource === 'function'
+
 function openSource(frame: StackFrame) {
   if (!frame.url || frame.isNative) return
   // browser.devtools.panels.openResource uses 0-based line/column numbers
@@ -37,7 +40,7 @@ function openSource(frame: StackFrame) {
           <template v-if="frame.url">
             <span class="at"> @ </span>
             <a
-              v-if="!frame.isNative"
+              v-if="canOpen && !frame.isNative"
               href="#"
               class="file-link"
               :title="frame.url + ':' + frame.line + ':' + frame.column"

@@ -1,5 +1,5 @@
 /**
- * V8 stack trace parser.
+ * Stack trace parser, for V8 and Firefox.
  *
  * Parses `Error().stack` strings into structured frames grouped by
  * async boundaries. Used by StackViewer to render navigable call stacks.
@@ -29,9 +29,16 @@ const FRAME_RE =
   /^\s+at\s+(async\s+)?(?:(.+?)\s+\((.+):(\d+):(\d+)\)|(.+):(\d+):(\d+))$/
 const NATIVE_RE = /^\s+at\s+(async\s+)?(.+?)\s+\(native\)$/
 
+// Firefox stack frame format, with no message line above the first:
+//   "FunctionName@url:line:col"
+//   "async*FunctionName@url:line:col", after "setTimeout handler*" and the like
+const FIREFOX_FRAME_RE = /^(?:([^@*]+)\*)?([^@]*)@(.+):(\d+):(\d+)$/
+
 /** Frames from the extension's own hook code — strip these from the top */
 const INTERNAL_PATTERNS = [
   'content-scripts/',
+  // Firefox's name for a content script in the page's world
+  '<anonymous code>',
   'webtransport-hook',
   '__moqtap',
   'wrapWritableStream',
@@ -51,10 +58,27 @@ export function parseStack(stack: string): StackGroup[] {
   const groups: StackGroup[] = []
   let currentGroup: StackGroup = { isAsync: false, frames: [] }
 
-  // Skip the first line (Error message)
-  for (let i = 1; i < lines.length; i++) {
+  const firefox = FIREFOX_FRAME_RE.test(lines[0])
+  // V8's first line is the error message
+  for (let i = firefox ? 0 : 1; i < lines.length; i++) {
     const line = lines[i]
     if (!line.trim()) continue
+
+    const ff = firefox ? line.match(FIREFOX_FRAME_RE) : null
+    if (ff) {
+      if (ff[1] && currentGroup.frames.length > 0) {
+        groups.push(currentGroup)
+        currentGroup = { isAsync: true, frames: [] }
+      }
+      currentGroup.frames.push({
+        functionName: ff[2] || '(anonymous)',
+        url: ff[3],
+        line: Number(ff[4]),
+        column: Number(ff[5]),
+        isNative: false,
+      })
+      continue
+    }
 
     // Check for native frame
     const nativeMatch = line.match(NATIVE_RE)
@@ -124,17 +148,16 @@ export function parseStack(stack: string): StackGroup[] {
   }
 
   // Strip internal (extension hook) frames from the top of the first group
-  if (groups.length > 0) {
-    const first = groups[0]
-    while (first.frames.length > 0 && isInternalFrame(first.frames[0])) {
-      first.frames.shift()
-    }
-    if (first.frames.length === 0) {
-      groups.shift()
-    }
+  let ownUrl: string | null = null
+  const top = groups[0]?.frames ?? []
+  while (top.length > 0 && isInternalFrame(top[0])) {
+    const frame = top.shift()!
+    // In a worker the hook is a script of its own, which also starts the page's
+    if (frame.functionName.includes('__moqtap')) ownUrl = frame.url
   }
-
   return groups
+    .map((g) => ({ ...g, frames: g.frames.filter((f) => f.raw || f.url !== ownUrl) }))
+    .filter((g) => g.frames.length > 0)
 }
 
 /** Extract just the filename from a URL */
