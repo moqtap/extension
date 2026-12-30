@@ -19,6 +19,9 @@ export const EXPORT_CHOICES: readonly ExportChoice[] = [
   { label: 'Export with payloads', payloads: true },
 ]
 
+/** Shown under the choices: either way the trace holds what sharing leaves out by default. */
+export const EXPORT_NOTE = 'Exports keep authorization tokens and URL queries.'
+
 /**
  * The trace as built, or without payloads: the share dialog's payloads-off
  * redaction and nothing else. Auth stays as the trace holds it, and the

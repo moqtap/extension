@@ -1,6 +1,6 @@
 import { readMoqtrace, type Trace, type TraceEvent, writeMoqtrace } from '@moqtap/trace'
 import { describe, expect, it } from 'vitest'
-import { EXPORT_CHOICES, exportedTrace } from './export-trace'
+import { EXPORT_CHOICES, EXPORT_NOTE, exportedTrace } from './export-trace'
 
 const bytes = (...b: number[]) => new Uint8Array(b)
 
@@ -68,6 +68,14 @@ function trace(withObjects = true): Trace {
 describe('the Export menu', () => {
   it('offers without payloads first, as the default', () => {
     expect(EXPORT_CHOICES.map((c) => c.payloads)).toEqual([false, true])
+  })
+
+  it('says that tokens and URL queries stay, as they do', async () => {
+    expect(EXPORT_NOTE).toMatch(/authorization tokens and URL queries/)
+    for (const { payloads } of EXPORT_CHOICES) {
+      const out = await exportedTrace(trace(), payloads, '22', new Set([0n]))
+      expect(out.header.endpoint).toBe('https://relay.example/moq?token=secret')
+    }
   })
 })
 

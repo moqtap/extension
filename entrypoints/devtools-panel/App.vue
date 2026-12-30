@@ -16,7 +16,7 @@ import TabStrip from './components/TabStrip.vue'
 import { DIRECT_NOTICE, impairmentProblem, pickProblem, refusalAction, refusalUpgrade } from './cli-copy'
 import { shownTracks } from './alias-tracks'
 import { connectionName } from './connection-name'
-import { EXPORT_CHOICES } from './export-trace'
+import { EXPORT_CHOICES, EXPORT_NOTE } from './export-trace'
 import { formatCount } from './format'
 import { impairmentButtonLabel, shortFingerprint } from './impair-choices'
 import { logoPlace, panelLayout, SIDEBAR_COLLAPSED_WIDTH, tabMenuHasConnection } from './layout'
@@ -549,6 +549,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onSettingsKey))
       >
         {{ choice.label }}
       </button>
+      <hr role="separator" />
+      <div class="mq-menu__label export-note" role="none">{{ EXPORT_NOTE }}</div>
     </PopupMenu>
     <PopupMenu v-if="moreOpen" :anchor="moreBtn" label="More options" @close="moreOpen = false">
       <button class="mq-menu__item" role="menuitem" @click="openSettings">Settings</button>
@@ -652,6 +654,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onSettingsKey))
 </template>
 
 <style scoped>
+.export-note {
+  max-width: 280px;
+  color: var(--ink-muted);
+}
 .panel {
   position: relative;
   display: flex;
