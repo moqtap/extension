@@ -6,7 +6,7 @@ import type { SessionEntry } from '../use-inspector'
 import Icon from './Icon.vue'
 import PopupMenu from './PopupMenu.vue'
 
-defineProps<{ sessions: SessionEntry[]; selected: SessionEntry | null }>()
+defineProps<{ sessions: SessionEntry[]; selected: SessionEntry | null; note?: string | null }>()
 const emit = defineEmits<{
   select: [id: string]
   /** The selected connection's context menu, at the pointer or under the picker. */
@@ -56,6 +56,10 @@ const btn = ref<HTMLButtonElement | null>(null)
       {{ connectionName(s) }}
       <span class="menu-hint">{{ s.imported ? 'imported' : s.closed ? 'closed' : 'open' }}</span>
     </button>
+    <template v-if="note">
+      <hr role="separator" />
+      <div class="mq-menu__label" role="none">{{ note }}</div>
+    </template>
   </PopupMenu>
 </template>
 

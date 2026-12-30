@@ -28,7 +28,7 @@ import { isImpairPageMsg, isTabAnswer, type WorkerImpairMsg } from '@/src/impair
 import { ANY_KEY } from '@/src/impair/flag'
 import { PageRoute, type WorkerLink } from '@/src/impair/page-route'
 import { checkUrl, decide, routeThroughCli, snapshotOptions } from '@/src/impair/route'
-import { answerHooked, HOOK_EVENT } from '@/src/workers/key'
+import { answerHooked, HOOK_EVENT, hookedBefore } from '@/src/workers/key'
 import { PageWorkers } from '@/src/workers/page-workers'
 import { sessionOpened } from '@/src/messaging/session-opened'
 import type { ContentToBackgroundMsg } from '@/src/messaging/types'
@@ -59,7 +59,12 @@ const pageRoute = new PageRoute(
   (msg) => forward(msg),
 )
 
-const pageWorkers = new PageWorkers()
+/** An earlier copy of this script has the page's workers, and reports them. */
+let replaced = false
+
+const pageWorkers = new PageWorkers((msg) => {
+  if (!replaced) forward(msg)
+})
 
 export default defineContentScript({
   matches: ['<all_urls>'],
@@ -69,6 +74,8 @@ export default defineContentScript({
   world: 'MAIN',
 
   main() {
+    replaced = hookedBefore()
+
     // The bridge's verdict for this origin, from the extension's list. It
     // arrives async; workers created before it go through the Proxy safety net.
     window.addEventListener('message', (event) => {
@@ -433,13 +440,14 @@ function replaceConstructor<T extends object>(
 }
 
 /**
- * Reports a worker that started without the hook, until it turns out that its
- * script cannot load without the hook either.
+ * Counts a worker that started without the hook and names it, until it turns
+ * out that its script cannot load without the hook either.
  *
  * @param onRuns called when it does run, so that the hook was at fault; null
  *   when its script ran with the hook too, and a message settles nothing
  */
 function watchUnhooked(worker: Worker | SharedWorker, url: string, onRuns: (() => void) | null = () => {}) {
+  const uncount = pageWorkers.addFailed(url)
   pageRoute.report('worker-uninstrumented', url)
   const messages: EventTarget = 'port' in worker ? worker.port : worker
   const runs = (ev: Event) => {
@@ -453,6 +461,7 @@ function watchUnhooked(worker: Worker | SharedWorker, url: string, onRuns: (() =
     // A worker that throws goes on running. One that never started gets an
     // event without a message.
     if ('message' in ev) return
+    uncount()
     pageRoute.withdraw('worker-uninstrumented', url)
   }
   const stop = () => {
@@ -465,7 +474,9 @@ function watchUnhooked(worker: Worker | SharedWorker, url: string, onRuns: (() =
 
 /** A worker of a frame whose workers are left alone, started by the browser. */
 function leaveAlone(worker: Worker | SharedWorker, url: string) {
+  pageWorkers.add()
   if (exclusion.failedHere) return watchUnhooked(worker, url)
+  pageWorkers.addListed()
   pageRoute.report('worker-uninstrumented', url)
 }
 
@@ -488,11 +499,16 @@ function patchWorkerConstructor(hookSource: string) {
   if (NativeWorker) {
     replaceConstructor('Worker', NativeWorker, (args, newTarget, patched) => {
       const native = () => Reflect.construct(NativeWorker, args, newTarget === patched ? NativeWorker : newTarget)
-      if (pageWorkers.passes()) return native()
+      if (pageWorkers.passes()) {
+        const worker = native()
+        pageWorkers.addPassed()
+        return worker
+      }
       const url = hookableUrl(args)
       // A subclass runs its methods on the worker itself, which the recovery proxy is not.
       if (url === null || newTarget !== patched) {
         const worker = native()
+        pageWorkers.add()
         watchUnhooked(worker, url ?? String(args[0]))
         return worker
       }
@@ -513,11 +529,12 @@ function patchWorkerConstructor(hookSource: string) {
         pageRoute.removeWorker(link)
         wrapped.revoke()
         const worker = native()
+        pageWorkers.add()
         addExclusion(url, String(err))
-        send({ type: 'worker:csp-blocked', workerUrl: url, error: String(err) })
         watchUnhooked(worker, url)
         return worker
       }
+      pageWorkers.add()
       const releaseUrl = keepUrl(url)
       listenImpair(target)
       return createWorkerProxy(
@@ -541,10 +558,15 @@ function patchWorkerConstructor(hookSource: string) {
     replaceConstructor('SharedWorker', NativeSharedWorker, (args, newTarget, patched) => {
       const proto = newTarget === patched ? NativeSharedWorker : newTarget
       const native = () => Reflect.construct(NativeSharedWorker, args, proto)
-      if (pageWorkers.passes()) return native()
+      if (pageWorkers.passes()) {
+        const worker = native()
+        pageWorkers.addPassed()
+        return worker
+      }
       const url = hookableUrl(args)
       if (url === null) {
         const worker = native()
+        pageWorkers.add()
         watchUnhooked(worker, String(args[0]))
         return worker
       }
@@ -566,17 +588,34 @@ function patchWorkerConstructor(hookSource: string) {
         pageRoute.removeWorker(link)
         wrapped.revoke()
         const unhooked = native()
+        pageWorkers.add()
         addExclusion(url, String(err))
         watchUnhooked(unhooked, url)
         return unhooked
       }
+      pageWorkers.add()
       target = worker.port
       listenImpair(worker.port)
       const releaseUrl = keepUrl(url)
+      // The policy refused the wrapper, or the page's script inside it.
+      let counted = false
+      const refused = () => {
+        if (counted) return
+        counted = true
+        pageWorkers.addFailed(url)
+      }
       attachSharedWorkerListener(worker, releaseUrl, () => {
+        refused()
         addExclusion(url, 'script-src blocks the script in a blob: worker')
       })
-      worker.addEventListener('error', releaseUrl, { once: true })
+      worker.addEventListener(
+        'error',
+        () => {
+          releaseUrl()
+          if (exclusion.failedHere) refused()
+        },
+        { once: true },
+      )
       return worker
     })
   }

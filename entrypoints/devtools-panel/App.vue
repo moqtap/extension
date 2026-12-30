@@ -27,13 +27,14 @@ import { isOff } from '@/src/cli/protocol'
 import { useAccount } from './use-account'
 import { useCli } from './use-cli'
 import { useInspector } from './use-inspector'
+import { failedNotice, LATE_NOTICE, listedNotice, passedNotice, workerCount } from './worker-copy'
 import logo from './moqtap-logo.svg?raw'
 
 const {
   sessions,
   selectedSessionId,
   missedConnections,
-  cspBlockedWorkers,
+  workers,
   workerExclusions,
   selectSession,
   clearSessions,
@@ -203,6 +204,11 @@ watch(missedConnections, (n, old) => {
   if (n > old) missedDismissed.value = false
 })
 
+const workersFailed = computed(() => failedNotice(workers.value))
+const workersListed = computed(() => listedNotice(workers.value))
+const workersPassed = computed(() => passedNotice(workers.value))
+const workersCreated = computed(() => workerCount(workers.value))
+
 // ── More menu and sharing ─────────────────────────────────────────
 const moreBtn = ref<HTMLButtonElement | null>(null)
 const moreOpen = ref(false)
@@ -309,6 +315,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onSettingsKey))
         v-if="layout.narrow && sessionList.length > 0"
         :sessions="sessionList"
         :selected="selectedSession"
+        :note="workersCreated"
         @select="selectConnection"
         @context="openPickerMenu"
       />
@@ -476,10 +483,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onSettingsKey))
         <button class="mq-btn--link inline-btn" @click="reloadPage">Reload the page</button>
         to capture them.
       </Infobar>
-      <Infobar v-if="cspBlockedWorkers.length > 0" kind="warning">
-        This site's security policy doesn't allow the extension to start its workers, so they start as the
-        site wrote them. The connections they open aren't captured or impaired.
+      <Infobar v-if="workers?.late || workersPassed" kind="info">
+        {{ workers?.late ? LATE_NOTICE : workersPassed }}
+        <template #actions>
+          <button class="mq-btn mq-btn--secondary" @click="reloadPage">Reload</button>
+        </template>
       </Infobar>
+      <Infobar v-if="workersFailed" kind="warning">{{ workersFailed }}</Infobar>
+      <Infobar v-if="workersListed" kind="info">{{ workersListed }}</Infobar>
     </div>
 
     <div v-if="!layout.tabsInline && (sideHead || (selectedSession && !settingsOpen))" class="tab-row">
@@ -601,6 +612,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onSettingsKey))
             @impair="(id, anchor) => (sessionMenu = { id, anchor })"
             @context="openRowMenu"
           />
+          <p v-if="workersCreated && !collapsed" class="side-note">{{ workersCreated }}</p>
           <div v-if="logoAt === 'side'" class="side-foot"><BrandLink /></div>
         </aside>
       </template>
@@ -625,6 +637,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onSettingsKey))
         <div v-else class="empty-state">
           <p class="empty-title">No WebTransport connections yet</p>
           <p class="empty-body">Connections appear here as the page opens them. Reload to capture them from the start.</p>
+          <p v-if="workersCreated" class="empty-body">{{ workersCreated }}</p>
           <div class="empty-actions">
             <button class="mq-btn mq-btn--secondary" @click="reloadPage">Reload page</button>
             <button class="mq-btn mq-btn--secondary" @click="handleImportClick">Import .moqtrace</button>
@@ -654,6 +667,11 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onSettingsKey))
 </template>
 
 <style scoped>
+.side-note {
+  margin: 0;
+  padding: var(--space-1) var(--space-2);
+  color: var(--ink-muted);
+}
 .export-note {
   max-width: 280px;
   color: var(--ink-muted);

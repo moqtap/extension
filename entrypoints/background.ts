@@ -75,6 +75,8 @@ import {
 import { startAccount } from '@/src/account/browser-account'
 import { setWorkerScript, startCli, workerScriptRegistered } from '@/src/cli/browser-cli'
 import { storageArea } from '@/src/account/stores'
+import { readWorkersMsg } from '@/src/workers/messages'
+import { TabReports } from '@/src/workers/reports'
 import { WorkerHook } from '@/src/workers/registration'
 import { openedSession, panelSessionOpened } from '@/src/messaging/session-opened'
 import { isImpairPageMsg } from '@/src/impair/messages'
@@ -1574,14 +1576,6 @@ function handleContentMessage(
       break
     }
 
-    case 'worker:csp-blocked': {
-      sendToPanel(tabId, {
-        type: 'panel:worker-csp-warning',
-        workerUrl: message.workerUrl,
-      })
-      break
-    }
-
     case 'worker:csp-recovered': {
       // The page can post this message itself, so nothing in it is trusted:
       // only the sending frame's own origin, as the browser reports it, is
@@ -1589,10 +1583,6 @@ function handleContentMessage(
       const accepted = acceptAutoExclusion(message, sender)
       if (accepted === null) break
       persistExclusion(accepted.origin, 'auto', accepted.error)
-      sendToPanel(tabId, {
-        type: 'panel:worker-csp-warning',
-        workerUrl: accepted.origin,
-      })
       break
     }
   }
@@ -1719,6 +1709,9 @@ export default defineBackground(() => {
     after: (ms, fn) => void setTimeout(fn, ms),
   })
   impair.onTab((tab) => workers.recheck(tab.tabId))
+  const workerReports = new TabReports()
+  const sendWorkers = (tabId: number) =>
+    sendToPanel(tabId, { type: 'panel:workers', workers: workerReports.view(tabId, workers.active) })
 
   // Handle long-lived connections from bridge content scripts and DevTools panels
   browser.runtime.onConnect.addListener((port) => {
@@ -1742,6 +1735,8 @@ export default defineBackground(() => {
       }
       framePorts.set(frameId, port)
 
+      workerReports.documentGone(tabId, frameId)
+
       // Port connection itself signals bridge:ready (page loaded/reloaded)
       handleBridgeReady(tabId, frameId)
       impair.frameConnected(tabId, frameId)
@@ -1753,6 +1748,13 @@ export default defineBackground(() => {
           else impair.failed(tabId, message.failure, message.url, message.startedAt ?? Date.now())
           return
         }
+        if (message.type === 'workers') {
+          const report = readWorkersMsg(message)
+          if (report === null) return
+          workerReports.report(tabId, frameId, report)
+          sendWorkers(tabId)
+          return
+        }
         handleContentMessage(message, tabId, frameId, sender)
       })
 
@@ -1762,6 +1764,8 @@ export default defineBackground(() => {
           fp.delete(frameId)
           if (fp.size === 0) bridgePorts.delete(tabId)
           impair.frameGone(tabId, frameId)
+          workerReports.documentGone(tabId, frameId)
+          sendWorkers(tabId)
         }
 
         // If this is an iframe (not main frame) and the tab is still alive,
@@ -1818,7 +1822,7 @@ export default defineBackground(() => {
         case 'panel:connect': {
           connectedTabId = msg.tabId
           panelPorts.set(msg.tabId, port)
-          void workers.panelOpened(msg.tabId)
+          void workers.panelOpened(msg.tabId).then(() => sendWorkers(msg.tabId))
 
           // Activate the tab's content script (start forwarding intercepted events)
           activateTab(msg.tabId)
@@ -2026,5 +2030,6 @@ export default defineBackground(() => {
     activatedTabs.delete(tabId)
     void impair.tabRemoved(tabId)
     workers.tabRemoved(tabId)
+    workerReports.forget(tabId)
   })
 })

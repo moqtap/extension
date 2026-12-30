@@ -1,3 +1,4 @@
+import type { TabWorkers, WorkersMsg } from '@/src/workers/messages'
 import type { CollectorStatus } from '../intercept/collector-presence'
 import type { ImpairPageMsg } from '../impair/messages'
 
@@ -162,13 +163,6 @@ export interface CaptureMissedMsg {
   connections: number
 }
 
-export interface WorkerCspBlockedMsg {
-  type: 'worker:csp-blocked'
-  tabId?: number
-  workerUrl: string
-  error: string
-}
-
 export interface WorkerCspRecoveredMsg {
   type: 'worker:csp-recovered'
   tabId?: number
@@ -205,11 +199,11 @@ export type ContentToBackgroundMsg =
   | StreamErrorMsg
   | SessionClosedMsg
   | BridgeReadyMsg
-  | WorkerCspBlockedMsg
   | WorkerCspRecoveredMsg
   | DatagramDataMsg
   | ImpairPageMsg
   | CaptureMissedMsg
+  | WorkersMsg
 
 // ─── Background -> Panel messages ────────────────────────────────────
 
@@ -397,9 +391,10 @@ export interface PanelTrackUpdateMsg {
   subscribeDoneAt?: number
 }
 
-export interface PanelWorkerCspWarningMsg {
-  type: 'panel:worker-csp-warning'
-  workerUrl: string
+export interface PanelWorkersMsg {
+  type: 'panel:workers'
+  /** Null when no document has reported. */
+  workers: TabWorkers | null
 }
 
 export interface PanelStreamDataResponseMsg {
@@ -511,7 +506,7 @@ export type BackgroundToPanelMsg =
   | PanelSessionClosedMsg
   | PanelInstrumentedMsg
   | PanelTrackUpdateMsg
-  | PanelWorkerCspWarningMsg
+  | PanelWorkersMsg
   | PanelStreamDataResponseMsg
   | PanelStreamCreatedMsg
   | PanelStreamRecordingMsg

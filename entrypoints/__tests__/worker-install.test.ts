@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { WorkersMsg } from '@/src/workers/messages'
 import { FakeWorker } from './fake-worker'
 
 vi.hoisted(() => {
@@ -54,6 +55,10 @@ const make = (url: unknown = '/w.js', name = 'Worker') => {
   return FakeWorker.made.findLast((w) => w.url !== 'port')!
 }
 const excluded = () => posted.some((m) => m.payload?.type === 'worker:csp-recovered')
+const report = async () => {
+  await settle()
+  return posted.map((m) => m.payload).findLast((p) => p?.type === 'workers') as WorkersMsg | undefined
+}
 const inspected = async () => {
   await load(true)
   say({ source: 'moqtap-activate' })
@@ -127,11 +132,12 @@ describe('worker hook installation', () => {
     say({ source: 'moqtap-activate' })
     urls.push(make('/w.js', name).url)
     expect(urls.map((u) => u.startsWith('blob:'))).toEqual([true, false, true])
+    expect(await report()).toMatchObject({ hooked: true, created: 3, passed: 1 })
   })
 })
 
 describe('content scripts that start in an open page', () => {
-  it('tell a page with the hook to stand down', async () => {
+  it('tell a page with the hook to stand down, and leave the reports to its script', async () => {
     await load(true)
     await reloadExtension()
     toBridge({ type: 'stand-down' })
@@ -139,6 +145,10 @@ describe('content scripts that start in an open page', () => {
     expect(stood).toHaveLength(1)
     say(stood[0]!)
     expect(make().url).toBe('/w.js')
+    say({ source: 'moqtap-activate' })
+    await settle()
+    const reports = posted.filter((m) => m.payload?.type === 'workers')
+    expect(reports.map((m) => m.payload)).toMatchObject([{ hooked: true, created: 1, passed: 1 }])
   })
 
   it('post nothing to a page without it', async () => {
@@ -161,6 +171,7 @@ describe.each(['Worker', 'SharedWorker'])('a patched %s', (name) => {
     it('refuses a call without new, and one without a URL', async () => {
       expect(() => (Patched() as unknown as (u: string) => void)('/w.js')).toThrow(TypeError)
       expect(() => new (Patched())()).toThrow('1 argument required')
+      expect(await report()).toMatchObject(state === 'inspected' ? { created: 0 } : {})
     })
 
     it('keeps the methods and fields of a subclass', () => {
@@ -192,15 +203,17 @@ describe.each(['Worker', 'SharedWorker'])('a patched %s', (name) => {
     }
     expect(() => make('http://[', name)).toThrow(expect.objectContaining({ name: 'SyntaxError' }))
     expect(() => make('https://other.example/w.js', name)).toThrow(expect.objectContaining({ name: 'SecurityError' }))
+    expect(await report()).toMatchObject({ created: 0, failed: 0 })
     expect(excluded()).toBe(false)
   })
 
-  it('does not list the site when the browser refuses the page\'s own URL too', async () => {
+  it('counts nothing when the browser refuses the page\'s own URL too', async () => {
     await inspected()
     NativeWorker.refuse = () => {
       throw new TypeError('invalid type')
     }
     expect(() => make('/w.js', name)).toThrow('invalid type')
+    expect(await report()).toMatchObject({ created: 0, failed: 0 })
     expect(excluded()).toBe(false)
   })
 
@@ -210,23 +223,27 @@ describe.each(['Worker', 'SharedWorker'])('a patched %s', (name) => {
       if (url.startsWith('blob:')) throw new DOMException('policy', 'SecurityError')
     }
     expect(make('/w.js', name).url).toBe('/w.js')
+    expect(await report()).toMatchObject({ created: 1, failed: 1, urls: [`${PAGE}/w.js`] })
     expect(excluded()).toBe(true)
   })
 
-  it('leaves the workers of a listed site alone', async () => {
+  it('leaves the workers of a listed site alone, which is no failure', async () => {
     await inspected()
     say({ source: 'moqtap-exclusions', excluded: true })
     expect(make('/w.js', name).url).toBe('/w.js')
+    expect(await report()).toMatchObject({ created: 1, failed: 0, listed: 1 })
   })
 })
 
 describe('a worker that fails', () => {
-  it('does not list the site when it fails without the hook too', async () => {
+  it('is not counted and does not list the site when it fails without the hook too', async () => {
     await inspected()
     make('/missing.js').emit('error', { message: 'NetworkError' })
     FakeWorker.made.at(-1)!.emit('error')
+    expect(await report()).toMatchObject({ created: 1, failed: 0, urls: [] })
     expect(excluded()).toBe(false)
     expect(make('/good.js').url).toMatch(/^blob:/)
+    expect(await report()).toMatchObject({ created: 2, failed: 0 })
   })
 
   it('is not held against the hook when its script ran and then threw', async () => {
@@ -240,21 +257,36 @@ describe('a worker that fails', () => {
     expect(excluded()).toBe(false)
   })
 
-  it('does not list the site when it throws before its first message', async () => {
+  it('stays counted when it throws before its first message, and does not list the site', async () => {
     await inspected()
     make('/throws.js').emit('error', { message: 'boom' })
     const second = FakeWorker.made.at(-1)!
     second.emit('error', { message: 'boom' })
     second.emit('message', { data: 'late' })
+    expect(await report()).toMatchObject({ created: 1, failed: 1, urls: [`${PAGE}/throws.js`] })
     expect(excluded()).toBe(false)
   })
 
-  it('lists the site once it runs without the hook', async () => {
+  it('is counted, and lists the site once it runs without the hook', async () => {
     await inspected()
     make('/w.js').emit('error', { message: 'blocked' })
+    expect(await report()).toMatchObject({ failed: 1, urls: [`${PAGE}/w.js`] })
     expect(excluded()).toBe(false)
     FakeWorker.made.at(-1)!.emit('message', { data: 'hi' })
     expect(excluded()).toBe(true)
+    FakeWorker.made.at(-1)!.emit('error', { message: 'later' })
+    expect(await report()).toMatchObject({ failed: 1 })
+  })
+
+  it('stays counted when a subclass worker runs and errors later', async () => {
+    await inspected()
+    class Sub extends (g.Worker as new (url: string) => object) {}
+    new Sub('/w.js')
+    const w = FakeWorker.made.at(-1)!
+    w.emit('message', { data: 'hi' })
+    w.emit('error', { message: 'later' })
+    expect(await report()).toMatchObject({ created: 1, failed: 1 })
+    expect(excluded()).toBe(false)
   })
 
   const violation = { blockedURI: 'blob', effectiveDirective: 'worker-src', disposition: 'enforce' }
@@ -266,15 +298,18 @@ describe('a worker that fails', () => {
     fire('securitypolicyviolation', violation)
     expect(excluded()).toBe(true)
     expect(make('/w.js').url).toBe('/w.js')
+    expect(await report()).toMatchObject({ created: 1, failed: 1, listed: 0 })
   })
 
-  it('lists the site for a SharedWorker only when a policy is why', async () => {
+  it('is counted for a SharedWorker only when a policy is why', async () => {
     await inspected()
     make('/missing.js', 'SharedWorker').emit('error')
+    expect(await report()).toMatchObject({ created: 1, failed: 0 })
     expect(excluded()).toBe(false)
     const refused = make('/w.js', 'SharedWorker') as NativeSharedWorker
     refused.port.emit('message', { data: { source: 'moqtap-script-refused' } })
     refused.emit('error')
+    expect(await report()).toMatchObject({ created: 2, failed: 1, urls: [`${PAGE}/w.js`] })
     expect(excluded()).toBe(true)
   })
 })

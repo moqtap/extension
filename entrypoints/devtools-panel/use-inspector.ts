@@ -1,3 +1,4 @@
+import type { TabWorkers } from '@/src/workers/messages'
 import type { CollectorStatus } from '@/src/intercept/collector-presence'
 /**
  * Composable for the DevTools panel — connects to background and
@@ -320,8 +321,8 @@ export function useInspector() {
   const connected = ref(false)
   /** Connections the page opened before DevTools that were never captured */
   const missedConnections = ref(0)
-  /** Worker URLs where instrumentation was blocked by CSP */
-  const cspBlockedWorkers = ref<string[]>([])
+  /** The tab's workers; null until a document reports. */
+  const workers = ref<TabWorkers | null>(null)
   /** Worker origin exclusion list (auto-detected + manual) */
   const workerExclusions = ref<
     Record<string, import('@/src/messaging/types').ExclusionEntry>
@@ -612,11 +613,8 @@ export function useInspector() {
         return false
       }
 
-      case 'panel:worker-csp-warning': {
-        const url = msg.workerUrl
-        if (!cspBlockedWorkers.value.includes(url)) {
-          cspBlockedWorkers.value = [...cspBlockedWorkers.value, url]
-        }
+      case 'panel:workers': {
+        workers.value = msg.workers
         return false
       }
 
@@ -837,7 +835,6 @@ export function useInspector() {
   function clearSessions() {
     sessions.value = new Map()
     selectedSessionId.value = null
-    cspBlockedWorkers.value = []
     importedStreamData.clear()
     // Tell background to clear IDB and reset stream counters
     if (port) {
@@ -1114,7 +1111,7 @@ export function useInspector() {
     selectedSessionId,
     connected,
     missedConnections,
-    cspBlockedWorkers,
+    workers,
     workerExclusions,
     streamCreationStacks,
     selectSession,
