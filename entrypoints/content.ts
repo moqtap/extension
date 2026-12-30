@@ -579,13 +579,69 @@ function buildLocationShim(originalUrl: string): string {
   return `try{Object.defineProperty(self,"location",{value:new URL(${urlStr}),configurable:true})}catch(e){}\n`
 }
 
+/**
+ * Resolves relative URLs against the original script, as an unwrapped worker
+ * does: a blob worker's base URL is its own blob URL, which resolves nothing.
+ *
+ * Only a URL that the script's base changes is replaced, and anything that
+ * does not parse goes to the native API as it came, which rejects it its way.
+ */
+export function buildUrlShim(originalUrl: string): string {
+  return `(function(){
+var base = ${JSON.stringify(originalUrl)}, NativeURL = URL, NativeRequest = self.Request, R = Reflect;
+function abs(u) {
+  try {
+    var s = "".concat(u), href = new NativeURL(s, base).href;
+    try { if (new NativeURL(s).href === href) return u; } catch(e) {}
+    return href;
+  } catch(e) { return u; }
+}
+function input(i) { return typeof NativeRequest === "function" && i instanceof NativeRequest ? i : abs(i); }
+function first(a) { if (a.length > 0) a[0] = input(a[0]); }
+function firstIfGiven(a) { if (a[0] !== undefined) first(a); }
+function patch(target, name, map, isConstructor) {
+  try {
+    var owner = target;
+    while (owner && !Object.prototype.hasOwnProperty.call(owner, name)) owner = Object.getPrototypeOf(owner);
+    var d = owner && Object.getOwnPropertyDescriptor(owner, name);
+    if (!d || typeof d.value !== "function") return;
+    var native = d.value;
+    var mapped = function(list) { var a = list.slice(); map(a); return a; };
+    d.value = new Proxy(native, isConstructor
+      ? { construct: function(t, a, nt) { return R.construct(t, mapped(a), nt === d.value ? t : nt); } }
+      : { apply: function(t, self_, a) { return R.apply(t, self_, mapped(a)); } });
+    Object.defineProperty(owner, name, d);
+    if (isConstructor) Object.defineProperty(native.prototype, "constructor", { value: d.value, writable: true, enumerable: false, configurable: true });
+  } catch(e) {}
+}
+patch(self, "fetch", first);
+patch(self, "importScripts", function(a) { for (var i = 0; i < a.length; i++) a[i] = abs(a[i]); });
+if (self.XMLHttpRequest) patch(self.XMLHttpRequest.prototype, "open", function(a) { if (a.length > 1) a[1] = abs(a[1]); });
+if (self.Cache) {
+  var cache = self.Cache.prototype;
+  ["add", "match", "put", "delete"].forEach(function(n) { patch(cache, n, first); });
+  ["matchAll", "keys"].forEach(function(n) { patch(cache, n, firstIfGiven); });
+  patch(cache, "addAll", function(a) {
+    if (a[0] != null && typeof a[0][Symbol.iterator] === "function") a[0] = Array.from(a[0], input);
+  });
+}
+if (self.CacheStorage) patch(self.CacheStorage.prototype, "match", first);
+if (self.Response) patch(self.Response, "redirect", function(a) { if (a.length > 0) a[0] = abs(a[0]); });
+patch(self, "Request", first, true);
+["EventSource", "WebSocket", "Worker", "SharedWorker"].forEach(function(n) {
+  patch(self, n, function(a) { if (a.length > 0) a[0] = abs(a[0]); }, true);
+});
+})();
+`
+}
+
 export function wrapWorkerScript(
   url: string | URL,
   options: WorkerOptions | undefined,
   hookSource: string,
 ): WrappedResult {
   const resolvedUrl = new URL(String(url), location.href).href
-  const hook = `${buildLocationShim(resolvedUrl)}${hookSource}\n`
+  const hook = `${buildLocationShim(resolvedUrl)}${buildUrlShim(resolvedUrl)}${hookSource}\n`
   // Signals that the worker's script loaded.
   const heartbeat =
     'try{(self.__moqtapPost||function(m){self.postMessage(m)})({source:"moqtap-hook-ready"})}catch(e){}'
