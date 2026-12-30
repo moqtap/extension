@@ -186,188 +186,215 @@ function addExclusion(workerUrl: string, error: string) {
 
 // ─── Worker Proxy with recovery ──────────────────────────────────────
 
-/** How long to wait for heartbeat/error before committing (ms) */
+/** How long a worker that has already posted may run before its heartbeat (ms) */
 const PROBATION_MS = 500
 
 type BufferedOp =
-  | { k: 'pm'; args: [message: unknown, transfer: Transferable[]] }
-  | {
-      k: 'ael'
-      args: [
-        type: string,
-        listener: EventListenerOrEventListenerObject,
-        options?: boolean | AddEventListenerOptions,
-      ]
-    }
-  | {
-      k: 'rel'
-      args: [
-        type: string,
-        listener: EventListenerOrEventListenerObject,
-        options?: boolean | EventListenerOptions,
-      ]
-    }
-  | {
-      k: 'set'
-      prop: 'onmessage' | 'onerror' | 'onmessageerror'
-      value: unknown
-    }
+  | { k: 'ael'; args: Parameters<Worker['addEventListener']> }
+  | { k: 'rel'; args: Parameters<Worker['removeEventListener']> }
+  | { k: 'set'; prop: string; value: unknown }
+
+/** Copies a message and moves its transferables now, as `postMessage` does. */
+function snapshotPost(
+  data: unknown,
+  transfer?: Transferable[] | StructuredSerializeOptions,
+): [unknown, Transferable[]] {
+  const list =
+    transfer == null
+      ? []
+      : Symbol.iterator in transfer
+        ? [...transfer]
+        : [...(transfer.transfer ?? [])]
+  return structuredClone([data, list] as [unknown, Transferable[]], { transfer: list })
+}
 
 /**
- * Wrap an instrumented Worker in a Proxy that detects async CSP failures
- * and transparently recovers by creating the original uninstrumented Worker.
+ * Wrap an instrumented Worker in a Proxy that recovers from a failed load by
+ * creating the original uninstrumented Worker.
  *
- * During a short probation period, all caller operations are buffered.
- * The proxy commits to the instrumented worker on heartbeat receipt,
- * or recovers on error, or commits on timeout.
+ * Until the hook's heartbeat, the worker's messages and the page's posts are
+ * held: on recovery the original worker runs from the start and sends its own.
+ * Listeners go on the worker at once and are recorded for the replacement.
  */
-function createWorkerProxy(
+export function createWorkerProxy(
   OrigWorker: new (url: string | URL, options?: WorkerOptions) => Worker,
   instrumentedWorker: Worker,
   originalUrl: string | URL,
   originalOptions: WorkerOptions | undefined,
-  blobUrl: string | URL,
+  onSettled: () => void,
   onGone: () => void,
   onUninstrumented: () => void,
 ): Worker {
   let worker = instrumentedWorker
   let settled = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const posts: [unknown, Transferable[]][] = []
   const ops: BufferedOp[] = []
+  const held: MessageEvent[] = []
 
-  function flush(target: Worker) {
-    for (const op of ops) {
-      switch (op.k) {
-        case 'pm':
-          target.postMessage(op.args[0], op.args[1])
-          break
-        case 'ael':
-          target.addEventListener(...op.args)
-          break
-        case 'rel':
-          target.removeEventListener(...op.args)
-          break
-        case 'set':
-          ;(target as unknown as Record<string, unknown>)[op.prop] = op.value
-          break
-      }
-    }
+  function settle() {
+    settled = true
+    clearTimeout(timer)
+    instrumentedWorker.removeEventListener('error', errorListener, true)
     ops.length = 0
+  }
+
+  function flushPosts() {
+    for (const [data, transfer] of posts.splice(0)) worker.postMessage(data, transfer)
+  }
+
+  // One message per task, so that a page awaiting one can listen for the next.
+  const drain = new MessageChannel()
+  drain.port1.onmessage = () => {
+    const ev = held.shift()
+    if (held.length > 0) drain.port2.postMessage(null)
+    else drain.port1.close()
+    if (ev) worker.dispatchEvent(ev)
   }
 
   function commit() {
     if (settled) return
-    settled = true
-    clearTimeout(timer)
-    worker.removeEventListener('message', heartbeatListener)
-    worker.removeEventListener('error', errorListener, true)
-    attachWorkerListener(worker)
-    flush(worker)
+    settle()
+    flushPosts()
+    if (held.length > 0) drain.port2.postMessage(null)
+    else drain.port1.close()
+    onSettled()
   }
 
   function recover(errMsg: string) {
-    if (settled) return
-    settled = true
-    clearTimeout(timer)
-    worker.removeEventListener('message', heartbeatListener)
-    worker.removeEventListener('error', errorListener, true)
+    const replay = ops.splice(0)
+    settle()
+    held.length = 0
+    drain.port1.close()
     worker.terminate()
-    revokeIfBlob(blobUrl)
     onGone()
-    // Create uninstrumented worker
     worker = new OrigWorker(originalUrl, originalOptions)
     onUninstrumented()
-    flush(worker)
-    // Record exclusion
+    for (const op of replay) {
+      if (op.k === 'ael') worker.addEventListener(...op.args)
+      else if (op.k === 'rel') worker.removeEventListener(...op.args)
+      else (worker as unknown as Record<string, unknown>)[op.prop] = op.value
+    }
+    flushPosts()
+    onSettled()
     addExclusion(new URL(String(originalUrl), location.href).href, errMsg)
   }
 
-  // Heartbeat: hook sends {source:"moqtap-hook-ready"} on successful load
-  const heartbeatListener = (ev: MessageEvent) => {
-    if (ev.data?.source === 'moqtap-hook-ready') {
+  const messageListener = (ev: MessageEvent) => {
+    // The page's own dispatches, and the held messages.
+    if (!ev.isTrusted) return
+    const source = ev.data?.source
+    if (source === 'moqtap-hook-ready') {
       ev.stopImmediatePropagation()
       commit()
+    } else if (source === 'moqtap-worker') {
+      ev.stopImmediatePropagation()
+      send(ev.data.payload as ContentToBackgroundMsg)
+    } else if (!settled || held.length > 0) {
+      ev.stopImmediatePropagation()
+      held.push(
+        new MessageEvent(ev.type, { data: ev.data, origin: ev.origin, ports: [...ev.ports] }),
+      )
+      // A worker whose script never returns sends no heartbeat.
+      if (!settled) timer ??= setTimeout(commit, PROBATION_MS)
     }
   }
-  worker.addEventListener('message', heartbeatListener)
+  worker.addEventListener('message', messageListener, true)
+  worker.addEventListener('messageerror', messageListener as EventListener, true)
 
   // Error: CSP or other load failure inside the blob worker
   const errorListener = (ev: Event) => {
-    if (settled) return
+    if (!ev.isTrusted) return
     ev.stopImmediatePropagation()
-    ;(ev as ErrorEvent).preventDefault?.()
+    ev.preventDefault()
     recover(String((ev as ErrorEvent).message || 'Worker load error'))
   }
-  worker.addEventListener('error', errorListener, {
-    capture: true,
-    once: true,
-  })
-
-  // Timeout fallback: if no signal within PROBATION_MS, assume success
-  const timer = setTimeout(() => {
-    if (!settled) commit()
-  }, PROBATION_MS)
+  worker.addEventListener('error', errorListener, true)
 
   return new Proxy({} as Worker, {
     get(_, prop) {
       if (prop === 'postMessage') {
-        return (data: unknown, transfer?: Transferable[]) => {
-          if (settled) worker.postMessage(data, transfer ?? [])
-          else ops.push({ k: 'pm', args: [data, transfer ?? []] })
+        return (data: unknown, transfer?: Transferable[] | StructuredSerializeOptions) => {
+          if (settled) worker.postMessage(data, (transfer ?? []) as Transferable[])
+          else posts.push(snapshotPost(data, transfer))
         }
       }
       if (prop === 'terminate') {
         return () => {
           if (!settled) {
-            settled = true
-            clearTimeout(timer)
-            worker.removeEventListener('message', heartbeatListener)
-            worker.removeEventListener('error', errorListener, true)
+            settle()
+            onSettled()
           }
+          posts.length = 0
+          held.length = 0
+          drain.port1.close()
           worker.terminate()
           onGone()
         }
       }
       if (prop === 'addEventListener') {
-        return (
-          type: string,
-          listener: EventListenerOrEventListenerObject,
-          options?: boolean | AddEventListenerOptions,
-        ) => {
-          if (settled) worker.addEventListener(type, listener, options)
-          else ops.push({ k: 'ael', args: [type, listener, options] })
+        return (...args: Parameters<Worker['addEventListener']>) => {
+          worker.addEventListener(...args)
+          if (!settled) ops.push({ k: 'ael', args })
         }
       }
       if (prop === 'removeEventListener') {
-        return (
-          type: string,
-          listener: EventListenerOrEventListenerObject,
-          options?: boolean | EventListenerOptions,
-        ) => {
-          if (settled) worker.removeEventListener(type, listener, options)
-          else ops.push({ k: 'rel', args: [type, listener, options] })
+        return (...args: Parameters<Worker['removeEventListener']>) => {
+          worker.removeEventListener(...args)
+          if (!settled) ops.push({ k: 'rel', args })
         }
       }
       const val = (worker as unknown as Record<string, unknown>)[prop as string]
-      return typeof val === 'function' ? (val as Function).bind(worker) : val
+      return typeof val === 'function' && prop in OrigWorker.prototype && !String(prop).startsWith('on')
+        ? (val as Function).bind(worker)
+        : val
     },
 
     set(_, prop, value) {
-      const p = prop as string
-      if (
-        !settled &&
-        (p === 'onmessage' || p === 'onerror' || p === 'onmessageerror')
-      ) {
-        ops.push({ k: 'set', prop: p, value })
-        return true
-      }
-      ;(worker as unknown as Record<string, unknown>)[p] = value
+      ;(worker as unknown as Record<string, unknown>)[prop as string] = value
+      if (!settled) ops.push({ k: 'set', prop: prop as string, value })
       return true
+    },
+
+    has(_, prop) {
+      return prop in worker
     },
 
     getPrototypeOf() {
       return OrigWorker.prototype
     },
   })
+}
+
+/**
+ * Keeps blob URLs alive while a wrapped worker has yet to load them: a page may
+ * revoke its URL as soon as the `Worker` constructor returns.
+ *
+ * @returns a function that marks a URL in use and returns its release
+ */
+export function deferRevocation(target: Pick<typeof URL, 'revokeObjectURL'>): (url: string | URL) => () => void {
+  const revoke = target.revokeObjectURL.bind(target)
+  const inUse = new Map<string, number>()
+  const revoked = new Set<string>()
+  target.revokeObjectURL = function revokeObjectURL(url: string) {
+    const key = String(url)
+    if (inUse.has(key)) revoked.add(key)
+    else revoke(url)
+  }
+  return (url) => {
+    const key = String(url)
+    if (!key.startsWith('blob:')) return () => {}
+    inUse.set(key, (inUse.get(key) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const n = inUse.get(key)! - 1
+      if (n > 0) return void inUse.set(key, n)
+      inUse.delete(key)
+      if (revoked.delete(key)) revoke(key)
+    }
+  }
 }
 
 // ─── Worker constructor patching ──────────────────────────────────────
@@ -379,6 +406,8 @@ function patchWorkerConstructor(hookSource: string) {
   let cspWarned = false
   // Once we discover CSP blocks blob: workers, skip for rest of page life
   let blocked = false
+
+  const keepUrl = deferRevocation(URL)
 
   // Patch Worker
   const OriginalWorker = glob.Worker as
@@ -403,6 +432,7 @@ function patchWorkerConstructor(hookSource: string) {
           wrappedUrl.url,
           wrappedUrl.options,
         )
+        const releaseUrl = keepUrl(url)
         target = instrumentedWorker
         listenImpair(instrumentedWorker)
         // Wrap in recovery proxy to handle async CSP failures
@@ -411,7 +441,10 @@ function patchWorkerConstructor(hookSource: string) {
           instrumentedWorker,
           url,
           options,
-          wrappedUrl.url,
+          () => {
+            releaseUrl()
+            wrappedUrl.revoke()
+          },
           () => pageRoute.removeWorker(link),
           () => pageRoute.report('worker-uninstrumented', workerHref(url)),
         )
@@ -419,7 +452,7 @@ function patchWorkerConstructor(hookSource: string) {
         pageRoute.removeWorker(link)
         // Synchronous CSP failure — blob: worker creation blocked
         blocked = true
-        revokeIfBlob(wrappedUrl.url)
+        wrappedUrl.revoke()
         addExclusion(new URL(String(url), location.href).href, String(err))
         if (!cspWarned) {
           cspWarned = true
@@ -474,11 +507,13 @@ function patchWorkerConstructor(hookSource: string) {
         )
         target = worker.port
         listenImpair(worker.port)
-        attachSharedWorkerListener(worker)
+        const releaseUrl = keepUrl(url)
+        attachSharedWorkerListener(worker, releaseUrl)
         // Async error detection for SharedWorker
         worker.addEventListener(
           'error',
           () => {
+            releaseUrl()
             if (!sharedBlocked) {
               sharedBlocked = true
               addExclusion(new URL(String(url), location.href).href, 'SharedWorker async CSP failure')
@@ -490,7 +525,7 @@ function patchWorkerConstructor(hookSource: string) {
       } catch (err) {
         pageRoute.removeWorker(link)
         sharedBlocked = true
-        revokeIfBlob(wrappedUrl.url)
+        wrappedUrl.revoke()
         addExclusion(new URL(String(url), location.href).href, String(err))
         if (!cspWarned) {
           cspWarned = true
@@ -522,19 +557,11 @@ function workerHref(url: string | URL): string {
   }
 }
 
-/** Revoke blob URL to avoid leaking memory */
-function revokeIfBlob(url: string | URL) {
-  try {
-    const s = String(url)
-    if (s.startsWith('blob:')) URL.revokeObjectURL(s)
-  } catch {
-    /* ignore */
-  }
-}
-
 interface WrappedResult {
-  url: string | URL
+  url: string
   options?: WorkerOptions
+  /** Frees the wrapper's blob URLs, once the worker has loaded or failed. */
+  revoke: () => void
 }
 
 /**
@@ -551,30 +578,31 @@ function buildLocationShim(originalUrl: string): string {
   return `try{Object.defineProperty(self,"location",{value:new URL(${urlStr}),configurable:true})}catch(e){}\n`
 }
 
-function wrapWorkerScript(
+export function wrapWorkerScript(
   url: string | URL,
   options: WorkerOptions | undefined,
   hookSource: string,
 ): WrappedResult {
-  const isModule = options?.type === 'module'
   const resolvedUrl = new URL(String(url), location.href).href
-  const locationShim = buildLocationShim(resolvedUrl)
-
-  // Heartbeat: signals the hook loaded successfully.
-  // Classic workers: importScripts is synchronous — if it throws, the heartbeat never fires.
-  // Module workers: static import failure prevents module evaluation, so we use dynamic import.
+  const hook = `${buildLocationShim(resolvedUrl)}${hookSource}\n`
+  // Signals that the worker's script loaded.
   const heartbeat =
     'try{(self.__moqtapPost||function(m){self.postMessage(m)})({source:"moqtap-hook-ready"})}catch(e){}'
-
-  if (isModule) {
-    const wrapper = `${locationShim}${hookSource}\nimport("${resolvedUrl}").then(function(){${heartbeat}},function(){});`
-    const blob = new Blob([wrapper], { type: 'application/javascript' })
-    return { url: URL.createObjectURL(blob), options }
-  } else {
-    const wrapper = `${locationShim}${hookSource}\nimportScripts("${resolvedUrl}");\n${heartbeat}`
-    const blob = new Blob([wrapper], { type: 'application/javascript' })
-    return { url: URL.createObjectURL(blob), options }
+  const target = JSON.stringify(resolvedUrl)
+  const urls: string[] = []
+  const script = (source: string) => {
+    const u = URL.createObjectURL(new Blob([source], { type: 'application/javascript' }))
+    urls.push(u)
+    return u
   }
+  // A module's imports all load before the first one runs, and one that fails to
+  // load is an error on the Worker. Importing dynamically would open the worker
+  // to messages before the page's module could listen for them.
+  const wrapper =
+    options?.type === 'module'
+      ? script(`import ${JSON.stringify(script(hook + heartbeat))};\nimport ${target};`)
+      : script(`${hook}importScripts(${target});\n${heartbeat}`)
+  return { url: wrapper, options, revoke: () => urls.forEach((u) => URL.revokeObjectURL(u)) }
 }
 
 /** Sets the worker hook's first impairment state before the worker's own code runs. */
@@ -591,29 +619,20 @@ function listenImpair(target: Worker | MessagePort) {
     event.stopImmediatePropagation()
     if (data.payload.type === 'impair:opened') pageRoute.opened(data.payload.url)
     else pageRoute.report(data.payload.failure, data.payload.url, data.payload.startedAt)
-  })
+  }, true)
 }
 
-function attachWorkerListener(worker: Worker) {
-  worker.addEventListener('message', (event: MessageEvent) => {
-    if (event.data?.source === 'moqtap-worker') {
-      event.stopImmediatePropagation()
-      const payload = event.data.payload as ContentToBackgroundMsg
-      send(payload)
-    }
-  })
-}
-
-function attachSharedWorkerListener(worker: SharedWorker) {
+function attachSharedWorkerListener(worker: SharedWorker, onReady: () => void) {
   worker.port.addEventListener('message', (event: MessageEvent) => {
     if (event.data?.source === 'moqtap-hook-ready') {
       event.stopImmediatePropagation()
+      onReady()
     } else if (event.data?.source === 'moqtap-worker') {
       event.stopImmediatePropagation()
       const payload = event.data.payload as ContentToBackgroundMsg
       send(payload)
     }
-  })
+  }, true)
   worker.port.start()
 }
 
@@ -652,8 +671,10 @@ if (__moqtapIsShared) {
     } catch(_) {}
   });
 }
+// Taken before the worker's script runs, which may replace self.postMessage.
+var __moqtapNative = __moqtapIsShared ? null : self.postMessage.bind(self);
 function __moqtapPost(payload, transfers) {
-  if (!__moqtapIsShared) { self.postMessage(payload, transfers || []); return; }
+  if (!__moqtapIsShared) { __moqtapNative(payload, transfers || []); return; }
   if (__moqtapPorts.length === 0) {
     // Nothing has connected yet. Hold a bounded backlog rather than drop it:
     // the heartbeat is posted at script evaluation, before any page can be

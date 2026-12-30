@@ -65,6 +65,15 @@ function fakeShared(): { scope: AnyScope; ctor: unknown; connect: (port: unknown
 const fakePort = () => ({ postMessage: vi.fn() })
 
 describe('a dedicated worker still posts through self', () => {
+  it('posts natively after the worker replaces or removes self.postMessage', () => {
+    const scope = fakeDedicated()
+    const native = scope.postMessage
+    evaluateHook(scope, undefined)
+    scope.postMessage = undefined
+    scope.__moqtapPost({ source: 'moqtap-hook-ready' })
+    expect(native).toHaveBeenCalledWith({ source: 'moqtap-hook-ready' }, [])
+  })
+
   it('routes messages to self.postMessage', () => {
     const scope = fakeDedicated()
     evaluateHook(scope, undefined)
