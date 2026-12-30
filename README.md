@@ -77,14 +77,15 @@ in through a background tab, and signing out there signs it out.
 
 ## Impairment with the moqtap CLI
 
-With `moqtap intercept --bridge` running, **Impairment** at the top of the
-panel sets a network profile for the inspected tab, from the profiles the CLI
-offers. While a profile is set, every WebTransport session the tab opens, in
-workers too, goes through the CLI on its own impaired link, including sessions
-that offer `protocols` or pass `serverCertificateHashes`. Changing the profile
-switches them live, and the profile stays with the tab across reloads until
-the tab closes. Off leaves those sessions running unimpaired and sends new
-ones directly. The inspector shows each session under the URL the page opened.
+With `moqtap intercept --bridge` running, the **No impairment** button in the
+panel's toolbar sets a network profile for the inspected tab, from the profiles
+the CLI offers, and then shows its name. While a profile is set, every
+WebTransport session the tab opens, in workers too, goes through the CLI on its
+own impaired link, including sessions that offer `protocols` or pass
+`serverCertificateHashes`. Changing the profile switches them live, and the
+profile stays with the tab across reloads until the tab closes. Off leaves
+those sessions running unimpaired and sends new ones directly. The inspector
+shows each session under the URL the page opened.
 
 Each session through the CLI shows its profile in the connection list; click
 it to give that session its own profile, or set it back to the tab's. Changing
