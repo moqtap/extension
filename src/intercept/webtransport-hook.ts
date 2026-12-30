@@ -115,6 +115,8 @@ export interface StreamInterceptor {
    *   bidi/uni) is a separate call site, and worth propagating: every MoQ
    *   dialect puts its control plane on bidi streams and bulk media on uni
    *   ones, so this separates signal from volume without decoding a byte.
+   * @param opens true for the stream's first bytes. A page can move bytes past
+   *   this hook, with `pipeTo` for one, so the first call may not carry them.
    */
   onData(
     sessionId: string,
@@ -123,6 +125,7 @@ export interface StreamInterceptor {
     direction: 'tx' | 'rx',
     bidi: boolean,
     stack?: string,
+    opens?: boolean,
   ): void
   onClose(sessionId: string, streamId: number): void
   onError(sessionId: string, streamId: number, error: unknown): void
@@ -305,6 +308,7 @@ export function installWebTransportHook(
             streamId,
             'rx',
             true,
+            false,
             onStream,
           )
           wrapWritableStream(
@@ -312,6 +316,7 @@ export function installWebTransportHook(
             sessionId,
             streamId,
             'tx',
+            true,
             true,
             onStream,
             true,
@@ -337,6 +342,7 @@ export function installWebTransportHook(
             streamId,
             'tx',
             false,
+            true,
             onStream,
           )
           onStream.onStreamCreated?.(sessionId, streamId, stack)
@@ -500,12 +506,15 @@ function wrapReadableStream(
   streamId: number,
   direction: 'tx' | 'rx',
   bidi: boolean,
+  /** This side opened the stream, so its first chunk is the stream's first. */
+  opener: boolean,
   interceptor: StreamInterceptor,
 ): void {
   if (!readable || typeof readable !== 'object') return
   const rs = readable as { getReader: () => ReadableStreamReader }
   if (typeof rs.getReader !== 'function') return
 
+  let opens = opener
   const origGetReader = rs.getReader.bind(rs)
   rs.getReader = () => {
     const reader = origGetReader()
@@ -522,7 +531,10 @@ function wrapReadableStream(
               result.value,
               direction,
               bidi,
+              undefined,
+              opens,
             )
+            opens = false
           }
           return result
         },
@@ -546,6 +558,8 @@ function wrapWritableStream(
   streamId: number,
   direction: 'tx' | 'rx',
   bidi: boolean,
+  /** This side opened the stream, so its first chunk is the stream's first. */
+  opener: boolean,
   interceptor: StreamInterceptor,
   captureStack = false,
 ): void {
@@ -553,6 +567,7 @@ function wrapWritableStream(
   const ws = writable as { getWriter: () => WritableStreamWriter }
   if (typeof ws.getWriter !== 'function') return
 
+  let opens = opener
   const origGetWriter = ws.getWriter.bind(ws)
   ws.getWriter = () => {
     const writer = origGetWriter()
@@ -560,7 +575,8 @@ function wrapWritableStream(
     writer.write = (chunk?: unknown) => {
       if (chunk instanceof Uint8Array) {
         const stack = captureStack ? new Error().stack : undefined
-        interceptor.onData(sessionId, streamId, chunk, direction, bidi, stack)
+        interceptor.onData(sessionId, streamId, chunk, direction, bidi, stack, opens)
+        if (chunk.byteLength > 0) opens = false
       }
       return origWrite(chunk)
     }
@@ -604,6 +620,7 @@ function tapIncomingStreams(
               streamId,
               'rx',
               true,
+              true,
               interceptor,
             )
             wrapWritableStream(
@@ -612,6 +629,7 @@ function tapIncomingStreams(
               streamId,
               'tx',
               true,
+              false,
               interceptor,
             )
           } else {
@@ -621,6 +639,7 @@ function tapIncomingStreams(
               streamId,
               'rx',
               false,
+              true,
               interceptor,
             )
           }

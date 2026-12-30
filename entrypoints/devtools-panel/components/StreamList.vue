@@ -84,6 +84,11 @@ function controlLabel(stream: StreamEntry): string | null {
 
 // ── Filter ────────────────────────────────────────────────────────
 
+function unknownTypeLabel(stream: StreamEntry): string {
+  const type = `0x${stream.unknownType!.toString(16)}`
+  return stream.bidi ? `Unexpected message type ${type}` : `Unknown stream type ${type}`
+}
+
 /** The display string used for matching — mirrors what the Track column shows */
 function streamLabel(stream: StreamEntry): string {
   const control = controlLabel(stream)
@@ -93,6 +98,7 @@ function streamLabel(stream: StreamEntry): string {
   if (track) return track.fullName + suffix
   if (stream.trackAlias != null) return `alias:${stream.trackAlias}${suffix}`
   if (stream.fetchRequestId != null) return `fetch:${stream.fetchRequestId}`
+  if (stream.unknownType != null) return unknownTypeLabel(stream)
   return `#${stream.streamId}`
 }
 
@@ -214,6 +220,7 @@ function transferParts(
             }}<span v-if="stream.datagramGroupKey" class="group-tag">g:{{ stream.groupId }}</span></span
           >
           <span v-else-if="stream.fetchRequestId != null" class="muted">fetch:{{ stream.fetchRequestId }}</span>
+          <span v-else-if="stream.unknownType != null" class="muted">{{ unknownTypeLabel(stream) }}</span>
           <span v-else class="muted">#{{ stream.streamId }}</span>
         </span>
         <span v-else-if="column.id === 'status'" class="muted">{{ statusText(stream) }}</span>

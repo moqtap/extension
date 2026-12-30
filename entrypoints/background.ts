@@ -34,10 +34,8 @@ import {
   detectStreamMedia,
   type StreamContentType,
 } from '@/src/detect/content-detect'
-import {
-  classifyStreamOpener,
-  hasRequestStreams,
-} from '@/src/detect/control-streams'
+import { decodeVarintForDraft } from '@/src/codec/varint'
+import { classifyStreamOpener } from '@/src/detect/control-streams'
 import {
   couldBeControlStream,
   detectFromControlStream,
@@ -169,8 +167,8 @@ interface ControlStreamState {
   /**
    * 'control' is the session control stream — bidirectional through draft-16,
    * one unidirectional stream per direction from draft-17. 'request' is a
-   * draft-17+ per-request bidirectional stream carrying one request and its
-   * responses.
+   * bidirectional stream carrying one request and its responses: every request
+   * from draft-17, SUBSCRIBE_NAMESPACE in draft-16.
    */
   role: 'control' | 'request'
   /** Message type of the first decoded message, which names a request stream */
@@ -236,6 +234,10 @@ interface StreamRecord {
   openedRecorded?: boolean
   /** Opening bytes held while the stream's leading varint is incomplete */
   controlLead?: Uint8Array
+  /** Its first captured bytes are the ones it opened with */
+  sawOpening?: boolean
+  /** The type it opened with, when the draft gives it no meaning in the stream's direction */
+  unknownType?: number
   /** Set once the stream's opening bytes proved it is not control-plane */
   notControlPlane?: boolean
   /** Opening bytes held while the data stream header is incomplete */
@@ -382,11 +384,10 @@ const MAX_OPENER_LEAD = 16
 /**
  * Find or establish the control-plane state for a stream.
  *
- * Through draft-16 the control plane is one stream, found by detection, so
- * this is a map lookup and nothing else runs. From draft-17 new control-plane
- * streams appear throughout the session — a request stream per SUBSCRIBE,
- * PUBLISH, FETCH and so on — so an unclassified stream is judged by its
- * opening bytes.
+ * Detection finds the first control stream. Others appear throughout the
+ * session — from draft-17 a request stream per SUBSCRIBE, PUBLISH, FETCH and
+ * so on, in draft-16 one per SUBSCRIBE_NAMESPACE — so an unclassified stream
+ * is judged by its direction and opening bytes.
  *
  * Known limitation: a stream whose first chunk arrived before the draft was
  * known cannot be classified, because the ids to match against are
@@ -405,7 +406,7 @@ function controlStreamFor(
   if (stream.notControlPlane) return null
 
   const draft = session.detectedDraft
-  if (!draft || !hasRequestStreams(draft)) return null
+  if (!draft) return null
 
   // Only a stream's opening bytes classify it: mid-stream payload could say
   // anything. `controlLead` is set only while a verdict is pending.
@@ -413,7 +414,7 @@ function controlStreamFor(
   if (!isFirstChunk && !prior) return null
 
   const lead = prior ? concatBytes(prior, bytes) : bytes
-  const verdict = classifyStreamOpener(lead, draft)
+  const verdict = classifyStreamOpener(lead, draft, stream.bidi === true)
 
   if (verdict === 'pending') {
     if (lead.length >= MAX_OPENER_LEAD) {
@@ -426,8 +427,10 @@ function controlStreamFor(
   }
 
   stream.controlLead = undefined
-  if (verdict === 'data') {
+  if (verdict === 'data' || verdict === 'unknown') {
     stream.notControlPlane = true
+    if (verdict === 'unknown' && stream.sawOpening)
+      stream.unknownType = decodeVarintForDraft(draft, lead, 0)[0]
     return null
   }
 
@@ -854,6 +857,7 @@ function replayState(tabId: number) {
           codecString: stream.codecString,
           objectProperties: stream.objectProperties,
           bidi: stream.bidi,
+          unknownType: stream.unknownType,
           ...(session.controlStreams.has(stream.streamId)
             ? {
                 isControl: true,
@@ -1099,6 +1103,7 @@ function handleContentMessage(
           closed: false,
           byteCount: 0,
           bidi: message.bidi,
+          sawOpening: message.opens === true,
         }
         session.streams.set(message.streamId, stream)
       } else if (stream.bidi === undefined) {
@@ -1236,8 +1241,12 @@ function handleContentMessage(
         if (isFirstChunk) stream.contentType = detectContentType(bytes)
 
         if (!isControlStream && !stream.headerRead) {
-          if (stream.controlLead) {
-            // Still possibly a request stream: hold the bytes until it is not.
+          if (stream.bidi || stream.unknownType !== undefined) {
+            // Only unidirectional streams of a known type have a data header.
+            if (!stream.controlLead) stream.headerRead = true
+            if (stream.unknownType !== undefined) detectionUpdated = true
+          } else if (stream.controlLead) {
+            // Still possibly a control stream: hold the bytes until it is not.
             stream.headerLead = stream.controlLead
           } else if (
             readHeader(stream, bytes, session.detectedDraft) &&
@@ -1300,6 +1309,7 @@ function handleContentMessage(
                 codecString: stream.codecString,
                 objectProperties: stream.objectProperties,
                 bidi: stream.bidi,
+                unknownType: stream.unknownType,
                 ...(isControlStream
                   ? {
                       isControl: true,

@@ -807,3 +807,71 @@ describe('WebTransport hook — routing through the moqtap CLI', () => {
     })
   })
 })
+
+/** A transport whose streams each carry two chunks. */
+class StreamingWebTransport {
+  static readable = () =>
+    new ReadableStream({
+      start(c) {
+        c.enqueue(new Uint8Array([1]))
+        c.enqueue(new Uint8Array([2]))
+      },
+    })
+  static pair = () => ({ readable: StreamingWebTransport.readable(), writable: new WritableStream() })
+  static of = (stream: unknown) => new ReadableStream({ start: (c) => c.enqueue(stream) })
+  ready = Promise.resolve()
+  closed = new Promise(() => {})
+  incomingBidirectionalStreams = StreamingWebTransport.of(StreamingWebTransport.pair())
+  incomingUnidirectionalStreams = StreamingWebTransport.of(StreamingWebTransport.readable())
+  createBidirectionalStream = async () => StreamingWebTransport.pair()
+  createUnidirectionalStream = async () => new WritableStream()
+}
+
+// biome-ignore lint/suspicious/noExplicitAny: the page's untyped transport
+async function useEveryStream(wt: any): Promise<void> {
+  const write = async (w: WritableStream) => {
+    const writer = w.getWriter()
+    await writer.write(new Uint8Array([1]))
+    await writer.write(new Uint8Array([2]))
+  }
+  const read = async (r: ReadableStream) => {
+    const reader = r.getReader()
+    await reader.read()
+    await reader.read()
+  }
+  const own = await wt.createBidirectionalStream()
+  await write(own.writable)
+  await read(own.readable)
+  await write(await wt.createUnidirectionalStream())
+  const theirs = (await wt.incomingBidirectionalStreams.getReader().read()).value
+  await read(theirs.readable)
+  await write(theirs.writable)
+  await read((await wt.incomingUnidirectionalStreams.getReader().read()).value)
+  // The request is piped past the hook, so only its response is seen.
+  const piped = await wt.createBidirectionalStream()
+  void StreamingWebTransport.readable().pipeTo(piped.writable)
+  await read(piped.readable)
+}
+
+/** Stream, side and whether the chunk opens its stream, in order. */
+const OPENINGS = [
+  [0, 'tx', true], [0, 'tx', false], [0, 'rx', false], [0, 'rx', false],
+  [1, 'tx', true], [1, 'tx', false],
+  [2, 'rx', true], [2, 'rx', false], [2, 'tx', false], [2, 'tx', false],
+  [3, 'rx', true], [3, 'rx', false],
+  [4, 'rx', false], [4, 'rx', false],
+]
+
+describe('the chunk that opens a stream', () => {
+  it('is the first one from the side that opened it, and is not claimed when it was piped', async () => {
+    const seen: unknown[] = []
+    const target = { WebTransport: StreamingWebTransport } as unknown as typeof globalThis
+    installWebTransportHook(target, () => {}, {
+      onData: (_s, id, _d, direction, _b, _stack, opens) => seen.push([id, direction, opens]),
+      onClose: () => {},
+      onError: () => {},
+    })
+    await useEveryStream(new target.WebTransport('https://relay.example'))
+    expect(seen).toEqual(OPENINGS)
+  })
+})

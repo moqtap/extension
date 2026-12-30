@@ -205,6 +205,8 @@ export interface StreamEntry {
    * aren't streams at all.
    */
   bidi?: boolean
+  /** The type it opened with, when the draft gives it no meaning in the stream's direction */
+  unknownType?: number
   /** True when this stream carries control-plane messages */
   isControl?: boolean
   /**
@@ -469,6 +471,7 @@ export function useInspector() {
               trackAlias: msg.trackAlias,
               fetchRequestId: msg.fetchRequestId,
               bidi: msg.bidi,
+              unknownType: msg.unknownType,
               isControl: msg.isControl,
               controlRole: msg.controlRole,
             }
@@ -482,6 +485,7 @@ export function useInspector() {
             stream.trackAlias = msg.trackAlias
             stream.fetchRequestId = msg.fetchRequestId
             if (msg.bidi !== undefined) stream.bidi = msg.bidi
+            stream.unknownType = msg.unknownType
             if (msg.isControl) stream.isControl = true
             if (msg.controlRole) stream.controlRole = msg.controlRole
           }
@@ -516,6 +520,7 @@ export function useInspector() {
             trackAlias: msg.trackAlias,
             fetchRequestId: msg.fetchRequestId,
             bidi: msg.bidi,
+            unknownType: msg.unknownType,
             isControl: msg.isControl,
             controlRole: msg.controlRole,
             firstDataAt: msg.firstDataAt,

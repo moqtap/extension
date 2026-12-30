@@ -110,7 +110,7 @@ function bootstrap() {
       send(sessionOpened(session, classifyConnection(session.createdAt)))
     },
     {
-      onData(sessionId, streamId, data, direction, bidi, stack) {
+      onData(sessionId, streamId, data, direction, bidi, stack, opens) {
         // Copy the buffer so the page retains the original and we can transfer the copy
         const copy = data.buffer.slice(
           data.byteOffset,
@@ -122,6 +122,7 @@ function bootstrap() {
           streamId,
           direction,
           bidi,
+          opens,
           data: copy,
           stack,
           capturedAt: Date.now(),
@@ -780,7 +781,7 @@ function __moqtapSend(msg) {
   }
 }
 
-function __moqtapWrapReadable(rs, sessionId, sid, dir, bidi) {
+function __moqtapWrapReadable(rs, sessionId, sid, dir, bidi, opens) {
   if (!rs || typeof rs !== "object" || typeof rs.getReader !== "function") return;
   var orig = rs.getReader.bind(rs);
   rs.getReader = function() {
@@ -791,7 +792,8 @@ function __moqtapWrapReadable(rs, sessionId, sid, dir, bidi) {
         if (result.done) {
           __moqtapSend({ type: "stream:closed", sessionId: sessionId, streamId: sid });
         } else if (result.value instanceof Uint8Array) {
-          __moqtapSend({ type: "stream:data", sessionId: sessionId, streamId: sid, direction: dir, bidi: bidi, data: __moqtapCopyBuf(result.value), capturedAt: Date.now() });
+          __moqtapSend({ type: "stream:data", sessionId: sessionId, streamId: sid, direction: dir, bidi: bidi, opens: opens, data: __moqtapCopyBuf(result.value), capturedAt: Date.now() });
+          opens = false;
         }
         return result;
       }, function(err) {
@@ -803,7 +805,7 @@ function __moqtapWrapReadable(rs, sessionId, sid, dir, bidi) {
   };
 }
 
-function __moqtapWrapWritable(ws, sessionId, sid, dir, bidi, captureStack) {
+function __moqtapWrapWritable(ws, sessionId, sid, dir, bidi, opens, captureStack) {
   if (!ws || typeof ws !== "object" || typeof ws.getWriter !== "function") return;
   var orig = ws.getWriter.bind(ws);
   ws.getWriter = function() {
@@ -812,7 +814,8 @@ function __moqtapWrapWritable(ws, sessionId, sid, dir, bidi, captureStack) {
     writer.write = function(chunk) {
       if (chunk instanceof Uint8Array) {
         var stack = captureStack ? (new Error().stack || "") : undefined;
-        __moqtapSend({ type: "stream:data", sessionId: sessionId, streamId: sid, direction: dir, bidi: bidi, data: __moqtapCopyBuf(chunk), stack: stack, capturedAt: Date.now() });
+        __moqtapSend({ type: "stream:data", sessionId: sessionId, streamId: sid, direction: dir, bidi: bidi, opens: opens, data: __moqtapCopyBuf(chunk), stack: stack, capturedAt: Date.now() });
+        if (chunk.byteLength > 0) opens = false;
       }
       return origWrite(chunk);
     };
@@ -837,10 +840,10 @@ function __moqtapTapIncoming(incoming, sessionId, isBidi) {
           var sid = __moqtapNextStreamId++;
           var stream = result.value;
           if (isBidi) {
-            __moqtapWrapReadable(stream.readable, sessionId, sid, "rx", true);
-            __moqtapWrapWritable(stream.writable, sessionId, sid, "tx", true);
+            __moqtapWrapReadable(stream.readable, sessionId, sid, "rx", true, true);
+            __moqtapWrapWritable(stream.writable, sessionId, sid, "tx", true, false);
           } else {
-            __moqtapWrapReadable(stream, sessionId, sid, "rx", false);
+            __moqtapWrapReadable(stream, sessionId, sid, "rx", false, true);
           }
         }
         return result;
@@ -940,8 +943,8 @@ if (OrigWT) {
       inst.createBidirectionalStream = function() {
         var sid = __moqtapNextStreamId++;
         return origBidi.apply(inst, arguments).then(function(stream) {
-          __moqtapWrapReadable(stream.readable, sessionId, sid, "rx", true);
-          __moqtapWrapWritable(stream.writable, sessionId, sid, "tx", true, true);
+          __moqtapWrapReadable(stream.readable, sessionId, sid, "rx", true, false);
+          __moqtapWrapWritable(stream.writable, sessionId, sid, "tx", true, true, true);
           return stream;
         });
       };
@@ -952,7 +955,7 @@ if (OrigWT) {
         var sid = __moqtapNextStreamId++;
         var stack = new Error().stack || "";
         return origUni.apply(inst, arguments).then(function(writable) {
-          __moqtapWrapWritable(writable, sessionId, sid, "tx", false);
+          __moqtapWrapWritable(writable, sessionId, sid, "tx", false, true);
           __moqtapSend({ type: "stream:created", sessionId: sessionId, streamId: sid, stack: stack });
           return writable;
         });

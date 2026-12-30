@@ -109,6 +109,8 @@ export interface StreamDataMsg {
    * "unknown" and fall back to the bulk path.
    */
   bidi?: boolean
+  /** True for the stream's first bytes; the first captured ones may be later ones. */
+  opens?: boolean
   /**
    * Wall-clock time (ms, Date.now) captured at the page-side intercept site,
    * as close to the actual WebTransport read/write as possible. Used by the
@@ -307,6 +309,8 @@ export interface PanelStreamDataMsg {
   objectProperties?: boolean
   /** Bidirectional stream (first chunk only; undefined if the page-side hook predates the flag) */
   bidi?: boolean
+  /** The type the stream opened with, when the draft gives it no meaning in that direction */
+  unknownType?: number
   /** True when this stream carries control-plane messages */
   isControl?: boolean
   /** Which kind of control-plane stream (draft-17+ distinguishes the two) */
@@ -342,6 +346,8 @@ export interface PanelStreamInfoMsg {
   objectProperties?: boolean
   /** Bidirectional stream (undefined if the page-side hook predates the flag) */
   bidi?: boolean
+  /** The type the stream opened with, when the draft gives it no meaning in that direction */
+  unknownType?: number
   /** True when this stream carries control-plane messages */
   isControl?: boolean
   /** Which kind of control-plane stream (draft-17+ distinguishes the two) */
