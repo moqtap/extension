@@ -49,6 +49,7 @@ export default defineConfig({
       'vitest.config.ts',
       'src/codec/test-helpers.ts',
       'src/account/test-fakes.ts',
+      'entrypoints/__tests__/fake-worker.ts',
       // Gitignored build and test output.
       'coverage/**',
       'dist/**',

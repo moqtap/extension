@@ -278,7 +278,7 @@ export function createWorkerProxy(
     }
     flushPosts()
     onSettled()
-    addExclusion(new URL(String(originalUrl), location.href).href, errMsg)
+    addExclusion(new URL(String(originalUrl), document.baseURI).href, errMsg)
   }
 
   const messageListener = (ev: MessageEvent) => {
@@ -346,7 +346,7 @@ export function createWorkerProxy(
         }
       }
       const val = (worker as unknown as Record<string, unknown>)[prop as string]
-      return typeof val === 'function' && prop in OrigWorker.prototype && !String(prop).startsWith('on')
+      return typeof val === 'function' && prop !== 'constructor' && prop in OrigWorker.prototype && !String(prop).startsWith('on')
         ? (val as Function).bind(worker)
         : val
     },
@@ -400,161 +400,143 @@ export function deferRevocation(target: Pick<typeof URL, 'revokeObjectURL'>): (u
 
 // ─── Worker constructor patching ──────────────────────────────────────
 
+type WorkerCtor = new (url: string | URL, options?: WorkerOptions) => Worker
+type SharedWorkerCtor = new (url: string | URL, options?: string | WorkerOptions) => SharedWorker
+
+/** Replaces a constructor of the page; all but `construct` stays the native one's. */
+function replaceConstructor<T extends object>(
+  name: 'Worker' | 'SharedWorker',
+  native: new (...args: never[]) => T,
+  construct: (args: unknown[], newTarget: Function, patched: Function) => T,
+) {
+  const patched: Function = new Proxy(native, {
+    construct: (_, args, newTarget) => construct(args, newTarget, patched),
+  })
+  ;(globalThis as Record<string, unknown>)[name] = patched
+  Object.defineProperty(native.prototype, 'constructor', {
+    value: patched,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  })
+}
+
 function patchWorkerConstructor(hookSource: string) {
   const glob = globalThis as Record<string, unknown>
-
-  // Track within this page load so we don't send multiple warnings
-  let cspWarned = false
-  // Once we discover CSP blocks blob: workers, skip for rest of page life
-  let blocked = false
-
   const keepUrl = deferRevocation(URL)
 
-  // Patch Worker
-  const OriginalWorker = glob.Worker as
-    (new (url: string | URL, options?: WorkerOptions) => Worker) | undefined
-  if (OriginalWorker) {
-    const PatchedWorker = function (
-      this: unknown,
-      url: string | URL,
-      options?: WorkerOptions,
-    ): Worker {
-      if (blocked || exclusion.excluded) {
-        pageRoute.report('worker-uninstrumented', workerHref(url))
-        return new OriginalWorker(url, options)
+  const NativeWorker = glob.Worker as WorkerCtor | undefined
+  if (NativeWorker) {
+    replaceConstructor('Worker', NativeWorker, (args, newTarget, patched) => {
+      const native = () => Reflect.construct(NativeWorker, args, newTarget === patched ? NativeWorker : newTarget)
+      const url = hookableUrl(args)
+      // A subclass runs its methods on the worker itself, which the recovery proxy is not.
+      if (url === null || newTarget !== patched) {
+        const worker = native()
+        pageRoute.report('worker-uninstrumented', url ?? String(args[0]))
+        return worker
+      }
+      if (exclusion.excluded) {
+        const worker = native()
+        pageRoute.report('worker-uninstrumented', url)
+        return worker
       }
 
+      const options = args[1] as WorkerOptions | undefined
       let target: Worker | null = null
       const link: WorkerLink = { post: (m) => target?.postMessage(m) }
       const init = pageRoute.addWorker(link)
-      const wrappedUrl = wrapWorkerScript(url, options, impairPrelude(init) + hookSource)
+      const wrapped = wrapWorkerScript(url, options, impairPrelude(init) + hookSource)
       try {
-        const instrumentedWorker = new OriginalWorker(
-          wrappedUrl.url,
-          wrappedUrl.options,
-        )
-        const releaseUrl = keepUrl(url)
-        target = instrumentedWorker
-        listenImpair(instrumentedWorker)
-        // Wrap in recovery proxy to handle async CSP failures
-        return createWorkerProxy(
-          OriginalWorker,
-          instrumentedWorker,
-          url,
-          options,
-          () => {
-            releaseUrl()
-            wrappedUrl.revoke()
-          },
-          () => pageRoute.removeWorker(link),
-          () => pageRoute.report('worker-uninstrumented', workerHref(url)),
-        )
+        target = new NativeWorker(wrapped.url, wrapped.options)
       } catch (err) {
         pageRoute.removeWorker(link)
-        // Synchronous CSP failure — blob: worker creation blocked
-        blocked = true
-        wrappedUrl.revoke()
-        addExclusion(new URL(String(url), location.href).href, String(err))
-        if (!cspWarned) {
-          cspWarned = true
-          send({
-            type: 'worker:csp-blocked',
-            workerUrl: new URL(String(url), location.href).href,
-            error: String(err),
-          } as ContentToBackgroundMsg)
-        }
-        pageRoute.report('worker-uninstrumented', workerHref(url))
-        return new OriginalWorker(url, options)
+        wrapped.revoke()
+        const worker = native()
+        addExclusion(url, String(err))
+        send({ type: 'worker:csp-blocked', workerUrl: url, error: String(err) })
+        pageRoute.report('worker-uninstrumented', url)
+        return worker
       }
-    } as unknown as typeof Worker
-    PatchedWorker.prototype = OriginalWorker.prototype
-    Object.defineProperty(PatchedWorker, 'name', { value: 'Worker' })
-    glob.Worker = PatchedWorker
+      const releaseUrl = keepUrl(url)
+      listenImpair(target)
+      return createWorkerProxy(
+        NativeWorker,
+        target,
+        args[0] as string | URL,
+        options,
+        () => {
+          releaseUrl()
+          wrapped.revoke()
+        },
+        () => pageRoute.removeWorker(link),
+        () => pageRoute.report('worker-uninstrumented', url),
+      )
+    })
   }
 
-  // Patch SharedWorker (simpler: async error detection, no Proxy recovery)
-  const OriginalSharedWorker = glob.SharedWorker as
-    | (new (
-        url: string | URL,
-        options?: string | WorkerOptions,
-      ) => SharedWorker)
-    | undefined
-  if (OriginalSharedWorker) {
-    let sharedBlocked = false
-
-    const PatchedSharedWorker = function (
-      this: unknown,
-      url: string | URL,
-      options?: string | WorkerOptions,
-    ): SharedWorker {
-      const opts: WorkerOptions | undefined =
-        typeof options === 'string' ? { name: options } : options
-
-      if (sharedBlocked || exclusion.excluded) {
-        pageRoute.report('worker-uninstrumented', workerHref(url))
-        const origOpts: string | WorkerOptions | undefined =
-          typeof options === 'string' ? options : opts
-        return new OriginalSharedWorker(url, origOpts)
+  // SharedWorker (simpler: no recovery, since its port is the page's already)
+  const NativeSharedWorker = glob.SharedWorker as SharedWorkerCtor | undefined
+  if (NativeSharedWorker) {
+    replaceConstructor('SharedWorker', NativeSharedWorker, (args, newTarget, patched) => {
+      const proto = newTarget === patched ? NativeSharedWorker : newTarget
+      const native = () => Reflect.construct(NativeSharedWorker, args, proto)
+      const url = hookableUrl(args)
+      if (url === null) {
+        const worker = native()
+        pageRoute.report('worker-uninstrumented', String(args[0]))
+        return worker
+      }
+      if (exclusion.excluded) {
+        const worker = native()
+        pageRoute.report('worker-uninstrumented', url)
+        return worker
       }
 
+      const options = (typeof args[1] === 'string' ? { name: args[1] } : args[1]) as WorkerOptions | undefined
       let target: MessagePort | null = null
       const link: WorkerLink = { post: (m) => target?.postMessage(m) }
       const init = pageRoute.addWorker(link)
-      const wrappedUrl = wrapWorkerScript(url, opts, impairPrelude(init) + hookSource)
+      const wrapped = wrapWorkerScript(url, options, impairPrelude(init) + hookSource)
+      let worker: SharedWorker
       try {
-        const worker = new OriginalSharedWorker(
-          wrappedUrl.url,
-          wrappedUrl.options,
-        )
-        target = worker.port
-        listenImpair(worker.port)
-        const releaseUrl = keepUrl(url)
-        attachSharedWorkerListener(worker, releaseUrl)
-        // Async error detection for SharedWorker
-        worker.addEventListener(
-          'error',
-          () => {
-            releaseUrl()
-            if (!sharedBlocked) {
-              sharedBlocked = true
-              addExclusion(new URL(String(url), location.href).href, 'SharedWorker async CSP failure')
-            }
-          },
-          { once: true },
-        )
-        return worker
+        worker = Reflect.construct(NativeSharedWorker, [wrapped.url, wrapped.options], proto)
       } catch (err) {
         pageRoute.removeWorker(link)
-        sharedBlocked = true
-        wrappedUrl.revoke()
-        addExclusion(new URL(String(url), location.href).href, String(err))
-        if (!cspWarned) {
-          cspWarned = true
-          send({
-            type: 'worker:csp-blocked',
-            workerUrl: new URL(String(url), location.href).href,
-            error: String(err),
-          } as ContentToBackgroundMsg)
-        }
-        pageRoute.report('worker-uninstrumented', workerHref(url))
-        const origOpts: string | WorkerOptions | undefined =
-          typeof options === 'string' ? options : opts
-        return new OriginalSharedWorker(url, origOpts)
+        wrapped.revoke()
+        const unhooked = native()
+        addExclusion(url, String(err))
+        pageRoute.report('worker-uninstrumented', url)
+        return unhooked
       }
-    } as unknown as typeof SharedWorker
-    PatchedSharedWorker.prototype = OriginalSharedWorker.prototype
-    Object.defineProperty(PatchedSharedWorker, 'name', {
-      value: 'SharedWorker',
+      target = worker.port
+      listenImpair(worker.port)
+      const releaseUrl = keepUrl(url)
+      attachSharedWorkerListener(worker, releaseUrl)
+      worker.addEventListener(
+        'error',
+        () => {
+          releaseUrl()
+          addExclusion(url, 'SharedWorker async CSP failure')
+        },
+        { once: true },
+      )
+      return worker
     })
-    glob.SharedWorker = PatchedSharedWorker
   }
 }
 
-function workerHref(url: string | URL): string {
+/**
+ * The URL a worker starts from, or null when only the browser can answer: it
+ * is missing, does not resolve, or its origin is not the page's.
+ */
+function hookableUrl(args: unknown[]): string | null {
+  if (args.length === 0) return null
   try {
-    return new URL(String(url), location.href).href
+    const u = new URL(String(args[0]), document.baseURI)
+    return u.protocol === 'data:' || u.origin === self.origin ? u.href : null
   } catch {
-    return String(url)
+    return null
   }
 }
 
@@ -640,7 +622,7 @@ export function wrapWorkerScript(
   options: WorkerOptions | undefined,
   hookSource: string,
 ): WrappedResult {
-  const resolvedUrl = new URL(String(url), location.href).href
+  const resolvedUrl = new URL(String(url), document.baseURI).href
   const hook = `${buildLocationShim(resolvedUrl)}${buildUrlShim(resolvedUrl)}${hookSource}\n`
   // Signals that the worker's script loaded.
   const heartbeat =
