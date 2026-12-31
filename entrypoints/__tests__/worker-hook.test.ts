@@ -453,13 +453,16 @@ describe('the worker hook routes through the moqtap CLI while the tab has a prof
       ready = Promise.reject(new Error('refused'))
       ready.catch(() => {})
     }
+    const hangNext = () => {
+      ready = new Promise(() => {})
+    }
     const throwNext = (err: unknown) => {
       throwing = err
     }
     const violate = (e: unknown) => {
       for (const fn of violations) fn(e)
     }
-    return { scope, built, sent, deliver, failNext, throwNext, violate, WebTransport }
+    return { scope, built, sent, deliver, failNext, hangNext, throwNext, violate, WebTransport }
   }
 
   const state = (any: boolean, answer: unknown) => ({ source: 'moqtap-impair-worker', any, answer })
@@ -583,6 +586,20 @@ describe('the worker hook routes through the moqtap CLI while the tab has a prof
   it('leaves the page its own messages', () => {
     const w = routedWorker(undefined)
     expect(w.deliver({ hello: 1 }).stopImmediatePropagation).not.toHaveBeenCalled()
+  })
+
+  it('says while a session waits for the local network prompt, and that it ended', async () => {
+    let change = () => {}
+    const status = { state: 'prompt', addEventListener: (_: string, fn: () => void) => void (change = fn) }
+    const w = routedWorker(on, { query: async () => status })
+    w.hangNext()
+    new w.scope.WebTransport('https://relay.example/moq')
+    await new Promise((r) => setTimeout(r, 0))
+    const asking = () => w.sent().flatMap((m: AnyScope) => (m.type === 'impair:asking' ? [m.on] : []))
+    expect(asking()).toEqual([true])
+    status.state = 'granted'
+    change()
+    expect(asking()).toEqual([true, false])
   })
 
   it('says when the local network permission refused the connection', async () => {

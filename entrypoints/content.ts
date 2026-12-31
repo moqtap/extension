@@ -23,7 +23,7 @@ import { PageExclusion } from '@/src/intercept/page-exclusion'
 import { classifyConnection } from '@/src/intercept/collector-presence'
 import { installWebTransportHook } from '@/src/intercept/webtransport-hook'
 import { deferWebTransport } from '@/src/intercept/deferred-webtransport'
-import { policyBlock, routeFailure } from '@/src/impair/local-network'
+import { isLocalOrigin, policyBlock, routeFailure, watchPrompt } from '@/src/impair/local-network'
 import { isImpairPageMsg, isTabAnswer, type WorkerImpairMsg } from '@/src/impair/messages'
 import { ANY_KEY } from '@/src/impair/flag'
 import { PageRoute, type WorkerLink } from '@/src/impair/page-route'
@@ -177,8 +177,11 @@ function bootstrap() {
       route: (url, options) => pageRoute.route(url, document.baseURI, options),
       wait: (fn) => pageRoute.wait(fn),
       threw: (url, err) => pageRoute.threw(url, err),
+      started: (ready) => {
+        void watchPrompt(navigator.permissions, isLocalOrigin(self.origin), ready, (on) => pageRoute.asking(null, on))
+      },
       failed: (url, cliUrl, startedAt) => {
-        void routeFailure(navigator.permissions).then((failure) => pageRoute.failed(failure, url, cliUrl, startedAt))
+        void routeFailure(navigator.permissions, isLocalOrigin(self.origin)).then((failure) => pageRoute.failed(failure, url, cliUrl, startedAt))
       },
       opened: (url) => pageRoute.opened(url),
     },
@@ -536,7 +539,7 @@ function patchWorkerConstructor(hookSource: string) {
       }
       pageWorkers.add()
       const releaseUrl = keepUrl(url)
-      listenImpair(target)
+      listenImpair(target, link)
       return createWorkerProxy(
         NativeWorker,
         target,
@@ -595,7 +598,7 @@ function patchWorkerConstructor(hookSource: string) {
       }
       pageWorkers.add()
       target = worker.port
-      listenImpair(worker.port)
+      listenImpair(worker.port, link)
       const releaseUrl = keepUrl(url)
       // The policy refused the wrapper, or the page's script inside it.
       let counted = false
@@ -746,12 +749,13 @@ function impairPrelude(init: WorkerImpairMsg): string {
 }
 
 /** Takes the worker hook's impairment reports off the worker's messages. */
-function listenImpair(target: Worker | MessagePort) {
+function listenImpair(target: Worker | MessagePort, link: WorkerLink) {
   target.addEventListener('message', (event: Event) => {
     const data = (event as MessageEvent).data
     if (data?.source !== 'moqtap-worker' || !isImpairPageMsg(data.payload)) return
     event.stopImmediatePropagation()
     if (data.payload.type === 'impair:opened') pageRoute.opened(data.payload.url)
+    else if (data.payload.type === 'impair:asking') pageRoute.asking(link, data.payload.on)
     else pageRoute.report(data.payload.failure, data.payload.url, data.payload.startedAt)
   }, true)
 }
@@ -865,6 +869,8 @@ var __moqtapCheckUrl = ${checkUrl.toString()};
 var __moqtapSnapshot = ${snapshotOptions.toString()};
 var __moqtapDefer = ${deferWebTransport.toString()};
 var __moqtapRouteFailure = ${routeFailure.toString()};
+var __moqtapWatchPrompt = ${watchPrompt.toString()};
+var __moqtapLocal = (${isLocalOrigin.toString()})(self.origin);
 var __moqtapPolicyBlock = ${policyBlock.toString()};
 var __moqtapBlocked = null;
 self.addEventListener("securitypolicyviolation", function(e) {
@@ -1080,10 +1086,13 @@ if (OrigWT) {
     }
     if (routed !== null && inst.ready && typeof inst.ready.then === "function") {
       var startedAt = Date.now();
+      __moqtapWatchPrompt(self.navigator && self.navigator.permissions, __moqtapLocal, inst.ready, function(on) {
+        __moqtapSend({ type: "impair:asking", on: on });
+      });
       inst.ready.then(function() {
         __moqtapSend({ type: "impair:opened", url: routed });
       }, function() {
-        __moqtapRouteFailure(self.navigator && self.navigator.permissions).then(function(f) {
+        __moqtapRouteFailure(self.navigator && self.navigator.permissions, __moqtapLocal).then(function(f) {
           if (target.indexOf(__moqtapBlocked + "/") === 0) f = "blocked-by-page";
           __moqtapSend({ type: "impair:failed", failure: f, url: routed, startedAt: startedAt });
         });

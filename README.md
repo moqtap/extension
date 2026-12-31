@@ -99,7 +99,8 @@ profile.
 
 A session that cannot go through the CLI fails, and the panel says what to
 do. A public site needs permission to access local network devices to reach
-the CLI on `127.0.0.1`, and a page whose Content Security Policy sets
+the CLI on `127.0.0.1`: the browser asks the first time, and the panel says to
+choose Allow while a session waits. A page whose Content Security Policy sets
 `connect-src` needs `https://127.0.0.1:*` in it. A worker moqtap cannot
 instrument, for example because the page's `worker-src` does not allow
 `blob:`, connects directly, and the panel says so.

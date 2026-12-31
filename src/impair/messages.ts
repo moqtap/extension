@@ -46,6 +46,8 @@ export type ImpairPageMsg =
   | { readonly type: 'impair:failed'; readonly failure: ImpairFailure; readonly url: string; readonly startedAt?: number }
   /** A session to `url` was established through the CLI. */
   | { readonly type: 'impair:opened'; readonly url: string }
+  /** Whether sessions to the CLI wait for the browser's local network prompt. */
+  | { readonly type: 'impair:asking'; readonly on: boolean }
 
 /** Main world → worker hook. */
 export interface WorkerImpairMsg extends RouteState {
@@ -79,6 +81,7 @@ export function isTabAnswerMsg(v: unknown): v is TabAnswerMsg {
 export function isImpairPageMsg(v: unknown): v is ImpairPageMsg {
   if (typeof v !== 'object' || v === null) return false
   const m = v as Record<string, unknown>
+  if (m.type === 'impair:asking') return typeof m.on === 'boolean'
   if (typeof m.url !== 'string') return false
   if (m.type === 'impair:opened') return true
   if (m.startedAt !== undefined && typeof m.startedAt !== 'number') return false

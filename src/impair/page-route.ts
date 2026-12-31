@@ -35,6 +35,9 @@ export class PageRoute {
   private timer: unknown = null
   /** The CLI origin the page's policy blocks; a document's policy never loosens. */
   private blocked: string | null = null
+  /** Sessions that wait for the browser's local network prompt, by worker; null for the document's own. */
+  private readonly asks = new Map<WorkerLink | null, number>()
+  private asked = false
 
   /** @param any whether some tab had a profile as this document started */
   constructor(
@@ -59,6 +62,8 @@ export class PageRoute {
     const early = this.early
     this.early = []
     for (const f of early) this.report(f.failure, f.url)
+    // A restarted background has forgotten it.
+    if (this.asked) this.post({ type: 'impair:asking', on: true })
     this.settled()
   }
 
@@ -92,6 +97,19 @@ export class PageRoute {
   /** A session went through the CLI, so an earlier failure to open `url` is over. */
   opened(url: string): void {
     this.post({ type: 'impair:opened', url })
+  }
+
+  /** One session of `from` started or stopped waiting for the browser's local network prompt. */
+  asking(from: WorkerLink | null, on: boolean): void {
+    this.asks.set(from, (this.asks.get(from) ?? 0) + (on ? 1 : -1))
+    this.askChanged()
+  }
+
+  private askChanged(): void {
+    const on = [...this.asks.values()].some((n) => n > 0)
+    if (on === this.asked) return
+    this.asked = on
+    this.post({ type: 'impair:asking', on })
   }
 
   /** A `securitypolicyviolation` event in this document. */
@@ -129,6 +147,8 @@ export class PageRoute {
 
   removeWorker(link: WorkerLink): void {
     this.workers.delete(link)
+    this.asks.delete(link)
+    this.askChanged()
   }
 
   private unanswered(): void {

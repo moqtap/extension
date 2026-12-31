@@ -79,6 +79,9 @@ function tabRefused(tab: TabImpairment | null, view: CliView | null): tab is Tab
 /** Why the tab's connections are not going through the CLI, with what to do; null when nothing is wrong. */
 export function impairmentProblem(tab: TabImpairment | null, view: CliView | null): string | null {
   if (tab === null) return null
+  if (tab.failure === 'asking') {
+    return 'If the browser asks whether this site may connect to apps on this device, choose Allow.'
+  }
   // A pick not taken leaves the tab on what was in force before, Off included.
   if (pickProblem(tab) && (tab.failure === null || tab.failure === 'no-cli')) {
     return cliProblem(view) ?? pickText(tab.error!, tab.refusal, tab.refusedName)
@@ -87,6 +90,13 @@ export function impairmentProblem(tab: TabImpairment | null, view: CliView | nul
   switch (tab.failure) {
     case 'local-network':
       return 'Allow this site to access local network devices, then reload.'
+    case 'local-network-unanswered':
+      return (
+        cliProblem(view) ??
+        (tab.error === 'unreachable'
+          ? NOT_RUNNING
+          : 'This site may need permission to connect to apps on this device. Reload, and choose Allow if the browser asks.')
+      )
     case 'worker-uninstrumented':
       return "A worker on this page started without the extension, so its connections aren't impaired. Allow blob: in the page's worker-src, remove the site from Worker exclusions in Settings, then reload."
     case 'blocked-by-page':

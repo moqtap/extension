@@ -1,7 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { impairmentProblem, sessionImpairmentProblem } from '@/entrypoints/devtools-panel/cli-copy'
 import type { CliView, TabImpairment } from '@/src/cli/messages'
-import { policyBlock, routeFailure } from './local-network'
+import { isLocalOrigin, policyBlock, routeFailure, watchPrompt } from './local-network'
 import { routeThroughCli, type Routed } from './route'
 
 const perms = (states: Record<string, string>) => ({
@@ -13,15 +13,92 @@ const perms = (states: Record<string, string>) => ({
 
 describe('routeFailure', () => {
   it('names the local network permission when the browser denied it', async () => {
-    expect(await routeFailure(perms({ 'loopback-network': 'denied' }))).toBe('local-network')
-    expect(await routeFailure(perms({ 'local-network-access': 'denied' }))).toBe('local-network')
+    expect(await routeFailure(perms({ 'loopback-network': 'denied' }), false)).toBe('local-network')
+    expect(await routeFailure(perms({ 'local-network-access': 'denied' }), false)).toBe('local-network')
   })
 
   it('reports any other failure as a CLI session failure', async () => {
-    expect(await routeFailure(perms({ 'loopback-network': 'granted' }))).toBe('cli-session')
-    expect(await routeFailure(perms({ 'loopback-network': 'prompt' }))).toBe('cli-session')
-    expect(await routeFailure(perms({}))).toBe('cli-session')
-    expect(await routeFailure(undefined)).toBe('cli-session')
+    expect(await routeFailure(perms({ 'loopback-network': 'granted' }), false)).toBe('cli-session')
+    expect(await routeFailure(perms({}), false)).toBe('cli-session')
+    expect(await routeFailure(undefined, false)).toBe('cli-session')
+  })
+
+  it('says that the permission was not given, except for a local page, which needs none', async () => {
+    const prompt = perms({ 'loopback-network': 'prompt', 'local-network-access': 'prompt' })
+    expect(await routeFailure(prompt, false)).toBe('local-network-unanswered')
+    expect(await routeFailure(prompt, true)).toBe('cli-session')
+  })
+})
+
+describe('isLocalOrigin', () => {
+  it.each(['http://localhost', 'https://localhost:5173', 'http://a.localhost:80', 'http://127.0.0.1:8000', 'http://[::1]:3000'])('is true for %s', (o) =>
+    expect(isLocalOrigin(o)).toBe(true),
+  )
+  it.each(['https://player.example', 'https://localhost.example', 'https://127.0.0.1.example', 'http://192.168.1.2', 'null'])('is false for %s', (o) =>
+    expect(isLocalOrigin(o)).toBe(false),
+  )
+})
+
+describe('watchPrompt', () => {
+  function setup(state: string, names = ['loopback-network']) {
+    let change = () => {}
+    let settle = () => {}
+    let fail = () => {}
+    const status = { state, addEventListener: (_: 'change', fn: () => void) => void (change = fn) }
+    const query = vi.fn(async ({ name }: { name: string }) => {
+      if (!names.includes(name)) throw new TypeError('unknown')
+      return status
+    })
+    const ready = new Promise<void>((res, rej) => {
+      settle = res
+      fail = () => rej(new Error('closed'))
+    })
+    const said: boolean[] = []
+    const watch = (local = false) => watchPrompt({ query }, local, ready, (on) => said.push(on))
+    const answer = (to: string) => {
+      status.state = to
+      change()
+    }
+    return { said, watch, answer, query, settle: () => settle(), fail: () => fail() }
+  }
+  const turn = () => new Promise((r) => setTimeout(r, 0))
+
+  it.each(['granted', 'denied'])('waits while the browser asks, until it is %s', async (to) => {
+    const s = setup('prompt')
+    await s.watch()
+    expect(s.said).toEqual([true])
+    s.answer(to)
+    expect(s.said).toEqual([true, false])
+    s.fail()
+    await turn()
+    expect(s.said).toEqual([true, false])
+  })
+
+  it.each(['settle', 'fail'] as const)('stops when the session does (%s), the prompt answered or not', async (how) => {
+    const s = setup('prompt', ['local-network-access'])
+    await s.watch()
+    s[how]()
+    await turn()
+    expect(s.said).toEqual([true, false])
+  })
+
+  it('says nothing when the browser need not ask, or the session settled first', async () => {
+    for (const state of ['granted', 'denied']) {
+      const s = setup(state)
+      await s.watch()
+      expect(s.said).toEqual([])
+    }
+    const none = setup('prompt', [])
+    await none.watch()
+    const local = setup('prompt')
+    await local.watch(true)
+    expect([none.said, local.said, local.query.mock.calls]).toEqual([[], [], []])
+    const done = setup('prompt')
+    done.settle()
+    await turn()
+    await done.watch()
+    await turn()
+    expect(done.said.at(-1) ?? false).toBe(false)
   })
 })
 
@@ -63,6 +140,18 @@ describe('the panel says why, with a remedy', () => {
     expect(impairmentProblem(tab({ failure: 'local-network' }), connected)).toBe(
       'Allow this site to access local network devices, then reload.',
     )
+  })
+
+  it('says what to choose while the browser asks, and after it was not answered', () => {
+    expect(impairmentProblem(tab({ failure: 'asking' }), connected)).toBe(
+      'If the browser asks whether this site may connect to apps on this device, choose Allow.',
+    )
+    const t = tab({ failure: 'local-network-unanswered' })
+    expect(impairmentProblem(t, connected)).toBe(
+      'This site may need permission to connect to apps on this device. Reload, and choose Allow if the browser asks.',
+    )
+    expect(impairmentProblem(t, { state: 'absent' })).toContain("isn't running")
+    expect(impairmentProblem({ ...t, error: 'unreachable' }, connected)).toContain("isn't running")
   })
 
   it("names the page's CSP when it blocks the CLI", () => {

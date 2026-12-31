@@ -149,6 +149,8 @@ export interface WebTransportRouter {
   wait(fn: () => void): void
   /** The constructor threw `err` for a CLI route. */
   threw(url: string, err: unknown): void
+  /** A routed session was started; `ready` settles when it is established or fails. */
+  started(ready: Promise<unknown>): void
   /** The session routed to `cliUrl` at `startedAt` failed to establish. */
   failed(url: string, cliUrl: string, startedAt: number): void
   /** A routed session was established. */
@@ -271,6 +273,7 @@ export function installWebTransportHook(
       const ready = instance.ready as Promise<unknown> | undefined
       if (ready && typeof ready.then === 'function') {
         const startedAt = Date.now()
+        router?.started(ready)
         ready.then(
           () => router?.opened(String(url)),
           () => router?.failed(String(url), route.url, startedAt),

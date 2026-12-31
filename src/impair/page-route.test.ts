@@ -59,6 +59,30 @@ describe('PageRoute', () => {
     expect(posted.at(-1)).toEqual({ type: 'impair:opened', url: URL1 })
   })
 
+  it('says that sessions wait for the local network prompt while any does, and again to a restarted background', () => {
+    const { route, posted } = setup(true)
+    route.apply(ON)
+    const a = { post: () => {} }
+    const b = { post: () => {} }
+    route.addWorker(a)
+    route.addWorker(b)
+    route.asking(null, true)
+    route.asking(null, true)
+    route.asking(a, true)
+    route.asking(b, true)
+    expect(posted).toEqual([{ type: 'impair:asking', on: true }])
+    route.apply(ON)
+    expect(posted).toHaveLength(2)
+    route.asking(null, false)
+    route.asking(null, false)
+    route.asking(a, false)
+    expect(posted).toHaveLength(2)
+    route.removeWorker(b)
+    expect(posted.at(-1)).toEqual({ type: 'impair:asking', on: false })
+    route.apply(ON)
+    expect(posted).toHaveLength(3)
+  })
+
   it('decides synchronously once it has the answer', () => {
     const { route } = setup(true)
     route.apply(OFF)

@@ -35,6 +35,7 @@ export interface TrustedCli {
  * - `no-cli`: the tab has a profile but no CLI tab port, so the connection was refused
  * - `no-answer`: the frame never heard its tab's profile, so the connection was refused
  * - `local-network`: the browser refused the page access to 127.0.0.1
+ * - `local-network-unanswered`: it failed before the page was given that access
  * - `cli-session`: the connection to the CLI failed for another reason
  * - `blocked-by-page`: the page's CSP does not allow connecting to 127.0.0.1
  * - `worker-uninstrumented`: a worker runs without the hook, so it connects directly
@@ -43,6 +44,7 @@ export type ImpairFailure =
   | 'no-cli'
   | 'no-answer'
   | 'local-network'
+  | 'local-network-unanswered'
   | 'cli-session'
   | 'blocked-by-page'
   | 'worker-uninstrumented'
@@ -51,6 +53,7 @@ export const IMPAIR_FAILURES: readonly ImpairFailure[] = [
   'no-cli',
   'no-answer',
   'local-network',
+  'local-network-unanswered',
   'cli-session',
   'blocked-by-page',
   'worker-uninstrumented',
@@ -96,7 +99,8 @@ export interface TabImpairment {
   readonly unknown: readonly string[]
   /** Sessions whose last profile change the CLI did not take. */
   readonly sessionErrors: readonly SessionFailure[]
-  readonly failure: ImpairFailure | null
+  /** `asking`: a connection waits for the browser's local network prompt. */
+  readonly failure: ImpairFailure | 'asking' | null
   readonly error: TabError | null
   /** What the CLI said, for `refused`. */
   readonly refusal: Refusal | null

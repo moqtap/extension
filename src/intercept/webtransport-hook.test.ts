@@ -613,7 +613,7 @@ describe('WebTransport hook — routing through the moqtap CLI', () => {
   const SESSION = 'AQEBAQEBAQEBAQEBAQEBAQ'
 
   function router(route: WebTransportRouter['route'], extra: Partial<WebTransportRouter> = {}): WebTransportRouter {
-    return { route, wait: vi.fn(), failed: vi.fn(), opened: vi.fn(), threw: vi.fn(), ...extra }
+    return { route, wait: vi.fn(), started: vi.fn(), failed: vi.fn(), opened: vi.fn(), threw: vi.fn(), ...extra }
   }
 
   function install(r: WebTransportRouter) {

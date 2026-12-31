@@ -76,6 +76,8 @@ interface TabProfile {
 interface TabState {
   /** Why connections failed, by URL, oldest first. */
   failures: Map<string, ImpairFailure>
+  /** Frames with a session that waits for the browser's local network prompt. */
+  asking: Set<number>
   /** A `cli-session` attempt from this time or before ran Offline or on an earlier tab port. */
   staleUntil: number
   error: TabError | null
@@ -141,7 +143,7 @@ export class ImpairManager {
       sessions: [...(p?.own ?? [])].map(([session, o]) => ({ session, ...o })),
       unknown: [...(p?.unknown ?? [])],
       sessionErrors: [...(p?.failed ?? [])].map(([session, f]) => ({ session, ...f })),
-      failure: s === undefined ? null : shown(s.failures),
+      failure: s === undefined ? null : s.asking.size > 0 && this.hasProfile(tabId) ? 'asking' : shown(s.failures),
       error: s?.error ?? (this.flagFailed && p !== undefined && !isOff(p.profile) ? 'flag' : null),
       refusal: s?.refusal ?? null,
       refusedName: s?.refusedName ?? null,
@@ -176,6 +178,7 @@ export class ImpairManager {
       this.frames.set(tabId, frames)
     }
     frames.add(frameId)
+    this.asking(tabId, frameId, false)
     if (frameId === 0 && this.states.get(tabId)?.failures.size) {
       this.state(tabId).failures.clear()
       this.emit(tabId)
@@ -184,10 +187,21 @@ export class ImpairManager {
   }
 
   frameGone(tabId: number, frameId: number): void {
+    this.asking(tabId, frameId, false)
     const frames = this.frames.get(tabId)
     if (frames === undefined) return
     frames.delete(frameId)
     if (frames.size === 0) this.frames.delete(tabId)
+  }
+
+  /** Whether a session of the frame waits for the browser's local network prompt. */
+  asking(tabId: number, frameId: number, on: boolean): void {
+    if (on === (this.states.get(tabId)?.asking.has(frameId) ?? false)) return
+    if (on && !this.profiles.has(tabId)) return
+    const { asking } = this.state(tabId)
+    if (on) asking.add(frameId)
+    else asking.delete(frameId)
+    this.emit(tabId)
   }
 
   /** @param startedAt when the connection was attempted, for `cli-session` */
@@ -530,7 +544,7 @@ export class ImpairManager {
   private state(tabId: number): TabState {
     let s = this.states.get(tabId)
     if (s === undefined) {
-      s = { failures: new Map(), staleUntil: 0, error: null, refusal: null, refusedName: null }
+      s = { failures: new Map(), asking: new Set(), staleUntil: 0, error: null, refusal: null, refusedName: null }
       this.states.set(tabId, s)
     }
     return s
